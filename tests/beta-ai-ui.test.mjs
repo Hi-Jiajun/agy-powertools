@@ -480,6 +480,7 @@ function createHarness(initialOpts = {}, { useFakeIO = false, useFakeTimers = fa
     enabled: true,
     language: 'zh-CN',
     betaThinkingTranslate: false,
+    betaActivityTranslate: false,
     betaThinkingEngine: 'free',
     betaThinkingDisplay: 'replace',
     betaThinkingTrigger: 'auto',
@@ -1934,4 +1935,152 @@ test('Loading placeholder waits 160ms grace, hides Tab badge, rotates every 2200
   assert.equal(document._listenerCount(), 0);
   assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
   assert.equal(editorWrap.hasAttribute('data-agy-ghost-active'), false);
+});
+
+test('Inline activity translation covers step-plan, focus header, agent-loading dedupe, command summary with exit code, micro-batching, theme tooltips, manual opt-in, and full dispose restoration', async () => {
+  const harness = createHarness({
+    enabled: true,
+    language: 'zh-CN',
+    betaThinkingTranslate: true,
+    betaActivityTranslate: false,
+    betaThinkingDisplay: 'replace',
+    betaThinkingTrigger: 'auto'
+  }, { useFakeIO: true, useFakeTimers: true });
+  const { h, document, api, env, ioInstances, requests, timers, flushMicrotasks } = harness;
+
+  const stepSpan = h('span', { className: 'min-w-0 truncate', title: 'Write closure report, JSON summary, and SHA256SUMS' }, 'Write closure report, JSON summary, and SHA256SUMS');
+  const zhStepSpan = h('span', { className: 'min-w-0 truncate', title: '已完成最终校验' }, '已完成最终校验');
+  const stepPlan = h('div', { 'data-testid': 'step-plan' },
+    h('ol', {},
+      h('li', { 'data-testid': 'step-plan-item' }, stepSpan),
+      h('li', { 'data-testid': 'step-plan-item' }, zhStepSpan)
+    )
+  );
+
+  const focusText = 'Running Step 3B final clean Boot 2B handover';
+  const focusShimmer = h('span', { className: 'shimmer-text-content' }, focusText);
+  const focusTitleSpan = h('span', { className: 'truncate', title: focusText },
+    h('span', { className: 'shimmer-text-mask' }, focusShimmer)
+  );
+  const focusBtn = h('button', { 'data-testid': 'tool-group-collapsible', 'aria-expanded': 'true' }, focusTitleSpan);
+
+  const loadingShimmer = h('span', { className: 'shimmer-text-content' }, focusText);
+  const loadingDiv = h('div', { 'data-testid': 'agent-loading' },
+    h('span', { className: 'animate-shimmer-text' },
+      h('span', { className: 'shimmer-text-mask' }, loadingShimmer)
+    )
+  );
+
+  const cmdOrig = 'dump Boot 2B misc TLR 500-511 and m4 head \u00b7 Exited with code 1';
+  const cmdSpan = h('span', { className: 'truncate text-muted-foreground', title: cmdOrig }, cmdOrig);
+  const cmdRow = h('div', { role: 'button', 'aria-expanded': 'false' },
+    h('div', {}, h('span', {}, '已运行'), cmdSpan)
+  );
+
+  const bareFileSpan = h('span', { className: 'truncate text-muted-foreground', title: 'step3_boot2_why7205.log #L1-103' }, 'step3_boot2_why7205.log #L1-103');
+  const bareFileRow = h('div', { role: 'button', 'aria-expanded': 'false' }, bareFileSpan);
+  const monoSpan = h('span', { className: 'truncate font-mono', title: 'git status --short --branch' }, 'git status --short --branch');
+  const monoRow = h('div', { role: 'button', 'aria-expanded': 'false' }, monoSpan);
+
+  const subView = h('div', { 'data-testid': 'subagent-tab-conversation' },
+    stepPlan, focusBtn, cmdRow, bareFileRow, monoRow, loadingDiv
+  );
+  document.body.appendChild(subView);
+
+  const map = new Map([
+    ['Write closure report, JSON summary, and SHA256SUMS', '编写收官报告、JSON 摘要与 SHA256SUMS'],
+    [focusText, '正在运行步骤 3B 最终干净 Boot 2B 交接'],
+    ['dump Boot 2B misc TLR 500-511 and m4 head', '转储 Boot 2B misc TLR 500-511 和 m4 头部']
+  ]);
+  harness.setRequestHandler((method, params) => {
+    if (method === 'beta.translateBatch') {
+      return Promise.resolve({
+        ok: true,
+        results: (params.texts || []).map(text => ({ text: map.get(text) || text, cached: false, skipped: false })),
+        engineUsed: 'free'
+      });
+    }
+    return { ok: true };
+  });
+
+  const controller = api.mountBetaAi(env);
+  await flushMicrotasks();
+
+  // Sub-toggle OFF by default: 0 RPCs and native DOM/title completely untouched
+  assert.equal(requests.filter(r => r.method === 'beta.translateBatch').length, 0);
+  assert.equal(stepSpan.hasAttribute('title'), true);
+  assert.equal(stepSpan.hasAttribute('data-pt-tip'), false);
+
+  // Enable betaActivityTranslate -> native title promoted to data-pt-tip, .font-mono excluded, still viewport lazy
+  harness.setOptions({ betaActivityTranslate: true });
+  harness.emit();
+  await flushMicrotasks();
+
+  assert.equal(requests.filter(r => r.method === 'beta.translateBatch').length, 0);
+  assert.equal(stepSpan.hasAttribute('title'), false);
+  assert.equal(stepSpan.getAttribute('data-pt-tip'), 'Write closure report, JSON summary, and SHA256SUMS');
+  assert.equal(zhStepSpan.hasAttribute('title'), false);
+  assert.equal(zhStepSpan.getAttribute('data-pt-tip'), '已完成最终校验');
+  assert.equal(monoSpan.hasAttribute('title'), true);
+  assert.equal(focusShimmer.hasAttribute('data-agy-inline-translate'), false);
+  assert.equal(focusTitleSpan.hasAttribute('data-agy-inline-translate'), true);
+
+  // Trigger intersection for all observed targets and advance 48ms micro-batch timer
+  assert.equal(ioInstances.length, 1);
+  for (const target of [...ioInstances[0].observed]) {
+    ioInstances[0].trigger(target, true);
+  }
+  timers.advance(50);
+  await flushMicrotasks();
+  await flushMicrotasks();
+
+  // All 3 unique items coalesce into 1 single beta.translateBatch RPC!
+  const batchReqs = requests.filter(r => r.method === 'beta.translateBatch');
+  assert.equal(batchReqs.length, 1);
+  assert.equal(batchReqs[0].params.texts.length, 3);
+  assert.equal(batchReqs[0].params.texts.includes('step3_boot2_why7205.log #L1-103'), false);
+  assert.equal(batchReqs[0].params.texts.includes('已完成最终校验'), false);
+  assert.equal(batchReqs[0].params.texts.includes('git status --short --branch'), false);
+
+  assert.equal(stepSpan.textContent, '编写收官报告、JSON 摘要与 SHA256SUMS');
+  assert.equal(stepSpan.getAttribute('data-pt-tip'), '编写收官报告、JSON 摘要与 SHA256SUMS');
+  assert.equal(focusShimmer.textContent, '正在运行步骤 3B 最终干净 Boot 2B 交接');
+  assert.equal(loadingShimmer.textContent, '正在运行步骤 3B 最终干净 Boot 2B 交接');
+  assert.equal(focusTitleSpan.getAttribute('data-pt-tip'), '正在运行步骤 3B 最终干净 Boot 2B 交接');
+  assert.equal(cmdSpan.textContent, '转储 Boot 2B misc TLR 500-511 和 m4 头部 - 退出码 1');
+  assert.equal(cmdSpan.getAttribute('data-pt-tip'), '转储 Boot 2B misc TLR 500-511 和 m4 头部 - 退出码 1');
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(cmdSpan.textContent), false);
+  assert.equal(bareFileSpan.textContent, 'step3_boot2_why7205.log #L1-103');
+  assert.equal(monoSpan.textContent, 'git status --short --branch');
+
+  // Switching to bilingual mode stacks translated + original inside data-pt-tip while keeping inline text single-line
+  harness.setOptions({ betaThinkingDisplay: 'bilingual' });
+  harness.emit();
+  await flushMicrotasks();
+  assert.equal(stepSpan.getAttribute('data-pt-tip'), '编写收官报告、JSON 摘要与 SHA256SUMS\nWrite closure report, JSON summary, and SHA256SUMS');
+
+  // Manual trigger mode restores original DOM cleanly and fires 0 new RPCs
+  harness.setOptions({ betaThinkingTrigger: 'manual' });
+  harness.emit();
+  await flushMicrotasks();
+  assert.equal(stepSpan.textContent, 'Write closure report, JSON summary, and SHA256SUMS');
+  assert.equal(stepSpan.getAttribute('title'), 'Write closure report, JSON summary, and SHA256SUMS');
+  assert.equal(stepSpan.hasAttribute('data-pt-tip'), false);
+  assert.equal(cmdSpan.textContent, cmdOrig);
+  assert.equal(focusShimmer.textContent, focusText);
+  assert.equal(loadingShimmer.textContent, focusText);
+  assert.equal(loadingDiv.hasAttribute('title'), false);
+  assert.equal(loadingDiv.hasAttribute('data-pt-tip'), false);
+
+  // Turning off betaActivityTranslate while keeping betaThinkingTranslate ON restores inline DOM cleanly
+  harness.setOptions({ betaThinkingTrigger: 'auto', betaActivityTranslate: false });
+  harness.emit();
+  await flushMicrotasks();
+  assert.equal(stepSpan.textContent, 'Write closure report, JSON summary, and SHA256SUMS');
+  assert.equal(stepSpan.getAttribute('title'), 'Write closure report, JSON summary, and SHA256SUMS');
+  assert.equal(stepSpan.hasAttribute('data-pt-tip'), false);
+
+  controller.dispose();
+  assert.equal(timers.pendingCount(), 0);
+  assert.equal(document._listenerCount(), 0);
 });

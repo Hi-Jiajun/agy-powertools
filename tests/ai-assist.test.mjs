@@ -1103,6 +1103,70 @@ test('createThinkingTranslator chunks oversized >3500-char paragraphs safely wit
   assert.ok(res.text.includes('lib/ai-provider.mjs'));
 });
 
+test('createThinkingTranslator.translateBatch coalesces Google/Edge array calls, falls back cleanly, preserves tokens, and persists cache once', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-translate-batch-'));
+  try {
+    let httpCalls = 0;
+    const translator = createThinkingTranslator({
+      dataDir: dir,
+      fetcher: async (url, init) => {
+        httpCalls += 1;
+        if (url.includes('translate-pa.googleapis.com')) {
+          const body = JSON.parse(init.body);
+          const list = body[0][0];
+          assert.equal(Array.isArray(list), true);
+          assert.equal(list.length, 3);
+          return makeJsonResponse([list.map(s => `ZH:${s}`), list.map(() => 'en')]);
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      }
+    });
+
+    const batchRes = await translator.translateBatch({
+      texts: [
+        'Verify images, scaffolds, and device baseline',
+        '已完成校验',
+        'Verify images, scaffolds, and device baseline',
+        'Inspect `lib/translator.mjs` carefully',
+        'Write closure report, JSON summary, and SHA256SUMS'
+      ],
+      targetLang: 'zh-CN',
+      engine: 'free'
+    });
+
+    assert.equal(batchRes.ok, true);
+    assert.equal(httpCalls, 1, 'should send exactly 1 native Google batch POST for 3 unique uncached items');
+    assert.equal(batchRes.results.length, 5);
+    assert.equal(batchRes.results[0].text, 'ZH:Verify images, scaffolds, and device baseline');
+    assert.equal(batchRes.results[1].skipped, true);
+    assert.equal(batchRes.results[2].text, 'ZH:Verify images, scaffolds, and device baseline');
+    assert.ok(batchRes.results[3].text.includes('`lib/translator.mjs`'));
+    assert.equal(batchRes.results[4].text, 'ZH:Write closure report, JSON summary, and SHA256SUMS');
+
+    // Second call hits cache with 0 HTTP calls
+    const cachedRes = await translator.translateBatch({
+      texts: ['Verify images, scaffolds, and device baseline', 'Inspect `lib/translator.mjs` carefully'],
+      targetLang: 'zh-CN',
+      engine: 'free'
+    });
+    assert.equal(httpCalls, 1);
+    assert.equal(cachedRes.results[0].cached, true);
+    assert.equal(cachedRes.results[1].cached, true);
+
+    // Reload from disk verifies single atomic persistence
+    const reloaded = createThinkingTranslator({ dataDir: dir, fetcher: async () => { throw new Error('must hit disk cache'); } });
+    const diskHit = await reloaded.translateBatch({
+      texts: ['Write closure report, JSON summary, and SHA256SUMS'],
+      targetLang: 'zh-CN',
+      engine: 'free'
+    });
+    assert.equal(diskHit.results[0].cached, true);
+    assert.equal(diskHit.results[0].text, 'ZH:Write closure report, JSON summary, and SHA256SUMS');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ============================================================================
 // 4. lib/intent-predictor.mjs tests
 // ============================================================================

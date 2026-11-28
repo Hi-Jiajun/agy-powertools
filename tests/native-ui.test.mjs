@@ -6789,6 +6789,7 @@ test('Settings Advanced 6th category tab renders inline Beta tags, dropdowns, cu
     enabled: true,
     language: 'zh-CN',
     betaThinkingTranslate: false,
+    betaActivityTranslate: false,
     betaThinkingEngine: 'free',
     betaThinkingDisplay: 'replace',
     betaThinkingTrigger: 'auto',
@@ -6971,6 +6972,11 @@ test('Settings Advanced 6th category tab renders inline Beta tags, dropdowns, cu
   assert.ok(findById(tree, 'agy-beta-engine-select'));
   assert.ok(findById(tree, 'agy-beta-display-select'));
   assert.ok(findById(tree, 'agy-beta-trigger-select'));
+  assert.ok(findById(tree, 'agy-setting-betaActivityTranslate'));
+  findById(tree, 'agy-setting-betaActivityTranslate').props.onCheckedChange(true);
+  await new Promise(r => setImmediate(r));
+  tree = renderTree(React.createElement(panels.Settings));
+  assert.equal(findById(tree, 'agy-setting-betaActivityTranslate').props.checked, true);
   findById(tree, 'agy-beta-clear-cache').props.onClick();
   await new Promise(r => setImmediate(r));
   tree = renderTree(React.createElement(panels.Settings));

@@ -589,6 +589,7 @@ test('Beta AI settings default off, validate provider::model refs, and keep outb
   assert.deepEqual([...THINKING_TRIGGER_MODES], ['auto', 'manual']);
 
   assert.equal(DEFAULT_SETTINGS.betaThinkingTranslate, false);
+  assert.equal(DEFAULT_SETTINGS.betaActivityTranslate, false);
   assert.equal(DEFAULT_SETTINGS.betaThinkingEngine, 'free');
   assert.equal(DEFAULT_SETTINGS.betaThinkingDisplay, 'replace');
   assert.equal(DEFAULT_SETTINGS.betaThinkingTrigger, 'auto');
@@ -601,6 +602,7 @@ test('Beta AI settings default off, validate provider::model refs, and keep outb
 
   for (const key of [
     'betaThinkingTranslate',
+    'betaActivityTranslate',
     'betaComposerPredict',
     'betaAiModel',
     'betaAiTranslateModel',
@@ -617,6 +619,7 @@ test('Beta AI settings default off, validate provider::model refs, and keep outb
 
     store.set({
       betaThinkingTranslate: true,
+      betaActivityTranslate: true,
       betaThinkingEngine: 'ai',
       betaThinkingDisplay: 'bilingual',
       betaThinkingTrigger: 'manual',
@@ -627,6 +630,7 @@ test('Beta AI settings default off, validate provider::model refs, and keep outb
     });
     const saved = createSettingsStore(dir).get();
     assert.equal(saved.betaThinkingTranslate, true);
+    assert.equal(saved.betaActivityTranslate, true);
     assert.equal(saved.betaThinkingEngine, 'ai');
     assert.equal(saved.betaThinkingDisplay, 'bilingual');
     assert.equal(saved.betaThinkingTrigger, 'manual');
