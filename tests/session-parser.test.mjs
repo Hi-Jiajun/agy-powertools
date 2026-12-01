@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseSessionData } from '../lib/session-parser.mjs';
@@ -273,5 +273,68 @@ test('the first canceled request still supplies a client context estimate', t =>
   assert.equal(context.source, 'client-estimate');
   assert.equal(context.usedTokens, 12000);
   assert.equal(context.maxTokens, 512000);
+  assert.equal(context.models.map(m => [m.fullName, m.isCurrent, m.usedTokens]).length, 1);
   assert.deepEqual(context.models.map(m => [m.fullName, m.isCurrent, m.usedTokens]), [[neon, true, 12000]]);
+});
+
+test('parseSessionData incrementally parses appended transcript lines and excludes buffered tail flushes from TTFT stats', t => {
+  const root = mkdtempSync(join(process.cwd(), '.agy-test-ttft-inc-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const logs = join(root, 'brain', 'ttft-inc', '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  mkdirSync(join(root, 'conversations'));
+  const transcript = join(logs, 'transcript.jsonl');
+
+  const line = (step_index, type, content) => JSON.stringify({
+    step_index, type, content, created_at: new Date((epoch + step_index) * 1000).toISOString()
+  });
+
+  // Initial transcript without trailing newline + UTF-8 content
+  writeFileSync(transcript, `${line(0, 'USER_INPUT', '首轮中文提问')}\n${line(1, 'PLANNER_RESPONSE', '第一段回答')}`);
+  const db = new DatabaseSync(join(root, 'conversations', 'ttft-inc.db'));
+  try {
+    db.exec('CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);');
+    const step = db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, 3, ?)');
+    const gen = db.prepare('INSERT INTO gen_metadata VALUES (?, ?)');
+    // Duration protobuf message: field 1 = seconds, field 2 = nanos
+    const dur = (sec, nanos = 0) => pack(uint(1, sec), ...(nanos ? [uint(2, nanos)] : []));
+    const addGen = (idx, { outTok, ttftSec, ttftNanos = 0, streamSec, streamNanos = 0 }) => {
+      step.run(idx, 15, pack(time(idx), end(idx + ttftSec + streamSec + 1)));
+      gen.run(idx, pack(field(1, pack(
+        uint(3, 1532),
+        field(4, pack(uint(2, 500), uint(3, outTok), uint(5, 1000))),
+        field(11, dur(ttftSec, ttftNanos)),
+        field(12, dur(streamSec, streamNanos)),
+        field(21, neon)
+      )), uint(2, idx)));
+    };
+    // Two genuine streamed generations (TTFT 1000ms and 3000ms) + one buffered tail flush (1707 tok in 800ms after 18s wait)
+    addGen(1, { outTok: 200, ttftSec: 1, streamSec: 2 });
+    addGen(3, { outTok: 300, ttftSec: 3, streamSec: 4 });
+    addGen(5, { outTok: 1707, ttftSec: 18, streamSec: 0, streamNanos: 800_000_000 });
+  } finally {
+    db.close();
+  }
+
+  const pass1 = parseSessionData('ttft-inc', { appDataDir: root, includeSessions: false });
+  assert.equal(pass1.telemetry.stepCount, 2);
+  assert.equal(pass1.telemetry.turnCount, 1);
+  assert.equal(pass1.telemetry.bufferedTtftCount, 1);
+  assert.equal(pass1.telemetry.avgTtftMs, 2000);
+  assert.equal(pass1.telemetry.p50TtftMs, 2000);
+  assert.equal(pass1.telemetry.p90TtftMs, 2800);
+  assert.equal(pass1.telemetry.lastTtftMs, 3000);
+
+  // Append new lines incrementally (first completing the unterminated tail line with \n)
+  appendFileSync(transcript, `\n${line(2, 'USER_INPUT', '第二轮追问')}\n${line(3, 'PLANNER_RESPONSE', '第二轮回复')}\n`);
+  const pass2 = parseSessionData('ttft-inc', { appDataDir: root, includeSessions: false });
+  assert.equal(pass2.telemetry.stepCount, 4);
+  assert.equal(pass2.telemetry.turnCount, 2);
+  assert.equal(pass2.turns[1].promptTitle, '第二轮追问');
+
+  // Truncate/rewrite smaller file -> cache must auto-invalidate without stale lines
+  writeFileSync(transcript, `${line(0, 'USER_INPUT', '重置后的会话')}\n`);
+  const pass3 = parseSessionData('ttft-inc', { appDataDir: root, includeSessions: false });
+  assert.equal(pass3.telemetry.stepCount, 1);
+  assert.equal(pass3.turns[0].promptTitle, '重置后的会话');
 });

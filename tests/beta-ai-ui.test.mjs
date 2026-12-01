@@ -2347,3 +2347,58 @@ test('Inline activity translation translates steps/focus/loading/summaries, pres
   assert.equal(externalTipSpan.getAttribute('data-pt-tip'), 'Native Powertools Tip');
   assert.equal(timers.pendingCount(), 0);
 });
+
+test('Continuous streaming thinking tail flushes within max-wait bound and __agyBetaTranslateDelta supports incremental append mode', async () => {
+  const harness = createHarness({
+    enabled: true,
+    language: 'zh-CN',
+    betaThinkingTranslate: true,
+    betaThinkingDisplay: 'replace',
+    betaThinkingTrigger: 'auto'
+  }, { useFakeTimers: true });
+  const { h, document, api, env, timers, requests, flushMicrotasks } = harness;
+
+  const trigger = h('button', { 'data-testid': 'thinking-collapsible-trigger', 'aria-expanded': 'true' },
+    h('span', { className: 'animate-spin' }),
+    'Thinking...'
+  );
+  const tailP = h('p', {}, 'Checking parser');
+  const mdEl = h('div', { 'data-markdown-root': 'true' }, tailP);
+  const view = h('div', { 'data-testid': 'conversation-view' },
+    h('div', {}, trigger, h('div', {}, mdEl))
+  );
+  document.body.appendChild(view);
+
+  const pendingResolvers = [];
+  harness.setRequestHandler((method, params) => {
+    if (method === 'beta.translateThinking') {
+      return new Promise(resolve => pendingResolvers.push({ params, resolve }));
+    }
+    return { ok: true };
+  });
+
+  const controller = api.mountBetaAi(env);
+  await flushMicrotasks();
+  assert.equal(requests.filter(r => r.method === 'beta.translateThinking').length, 0);
+
+  // Keep appending every 250ms (< 480ms idle debounce): without max-wait cap this would starve forever
+  for (const suffix of [' state', ' across', ' files', ' right now']) {
+    timers.advance(250);
+    await flushMicrotasks();
+    tailP.textContent += suffix;
+    controller.sync();
+    await flushMicrotasks();
+  }
+  const tReqs = requests.filter(r => r.method === 'beta.translateThinking');
+  assert.ok(tReqs.length >= 1, 'Continuous streaming must flush pending tail once max-wait bound elapses');
+
+  // Verify incremental append mode on __agyBetaTranslateDelta
+  const reqId = tReqs[0].params.reqId;
+  harness.context.__agyBetaTranslateDelta(reqId, '正在检查');
+  harness.context.__agyBetaTranslateDelta(reqId, '解析器状态', 'append');
+  assert.ok(view.querySelector('.agy-beta-translate-body').textContent.includes('正在检查解析器状态'));
+
+  for (const p of pendingResolvers) p.resolve({ ok: true, text: '正在检查解析器状态', cached: false, engineUsed: 'ai' });
+  await flushMicrotasks();
+  controller.dispose();
+});

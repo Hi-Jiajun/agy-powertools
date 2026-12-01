@@ -1,13 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import https from 'node:https';
 import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   DEFAULT_PROXY_BYPASS,
   checkProxyPortOpen,
   chromiumProxyArgs,
   createProxyFetcher,
+  destroyProxyPools,
   httpsGetThroughProxy,
   httpsRequestThroughProxy,
   inspectProxyRuntime,
@@ -898,6 +902,67 @@ test('httpsRequestThroughProxy supports POST JSON, Fetch headers/arrayBuffer, SS
       clearTimeout(timer);
       clearInterval(timer);
     }
+    await httpProxy.close();
+    await httpsServer.close();
+  }
+});
+
+test('httpsRequestThroughProxy reuses pooled Keep-Alive tunnels and resolveEffectiveProxyConfig caches settings.json by mtime', async () => {
+  const targetHost = 'pool-reuse.example.test';
+  const { key, cert } = createSelfSignedCert(targetHost);
+  const httpsServer = await listenHttps({ key, cert }, (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'keep-alive' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  let connectCount = 0;
+  const httpProxy = await listenTcp(clientSocket => {
+    let buf = Buffer.alloc(0);
+    const onData = chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      const idx = buf.indexOf('\r\n\r\n');
+      if (idx === -1) return;
+      clientSocket.off('data', onData);
+      const firstLine = buf.subarray(0, idx).toString('utf8').split('\r\n')[0];
+      const match = firstLine.match(/^CONNECT\s+([^:\s]+):(\d+)\s+HTTP\/1\.[01]$/i);
+      if (!match) { clientSocket.destroy(); return; }
+      connectCount += 1;
+      const upstream = net.connect({ host: '127.0.0.1', port: Number(match[2]) }, () => {
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        const rest = buf.subarray(idx + 4);
+        if (rest.length) upstream.write(rest);
+        clientSocket.pipe(upstream);
+        upstream.pipe(clientSocket);
+      });
+      upstream.on('error', () => clientSocket.destroy());
+      clientSocket.on('error', () => upstream.destroy());
+    };
+    clientSocket.on('data', onData);
+  });
+
+  const tempHome = mkdtempSync(join(tmpdir(), 'agy-proxy-cfg-cache-'));
+  try {
+    const proxyUrl = `http://127.0.0.1:${httpProxy.port}`;
+    const targetUrl = `https://${targetHost}:${httpsServer.port}/ping`;
+    const r1 = await httpsRequestThroughProxy(targetUrl, proxyUrl, { tlsOptions: { ca: cert }, timeoutMs: 5000 });
+    assert.deepEqual(await r1.json(), { ok: true });
+    const r2 = await httpsRequestThroughProxy(targetUrl, proxyUrl, { tlsOptions: { ca: cert }, timeoutMs: 5000 });
+    assert.deepEqual(await r2.json(), { ok: true });
+    assert.equal(connectCount, 1, 'Second request to same proxy+origin must reuse Keep-Alive tunnel with 1 CONNECT');
+
+    // resolveEffectiveProxyConfig caches settings.json and invalidates cleanly on edit or deletion
+    const settingsDir = join(tempHome, '.gemini', 'antigravity', 'plugin_data', 'agy-powertools');
+    mkdirSync(settingsDir, { recursive: true });
+    const settingsPath = join(settingsDir, 'settings.json');
+    writeFileSync(settingsPath, JSON.stringify({ proxyEnabled: true, proxyUrl: 'http://127.0.0.1:7897' }));
+    assert.equal(resolveEffectiveProxyConfig({ home: tempHome, env: {} }).proxyUrl, 'http://127.0.0.1:7897');
+    assert.equal(resolveEffectiveProxyConfig({ home: tempHome, env: {} }).proxyUrl, 'http://127.0.0.1:7897');
+    writeFileSync(settingsPath, JSON.stringify({ proxyEnabled: true, proxyUrl: 'http://127.0.0.1:8888', proxyBypass: 'localhost,127.0.0.1,::1,*.corp' }));
+    assert.equal(resolveEffectiveProxyConfig({ home: tempHome, env: {} }).proxyUrl, 'http://127.0.0.1:8888');
+    rmSync(settingsPath);
+    assert.equal(resolveEffectiveProxyConfig({ home: tempHome, env: {} }).proxyUrl, '');
+  } finally {
+    destroyProxyPools();
+    rmSync(tempHome, { recursive: true, force: true });
     await httpProxy.close();
     await httpsServer.close();
   }

@@ -683,10 +683,12 @@ test('createThinkingTranslator supports useCache: false and kind: title for free
     assert.equal(aiTitleDefaultMax.text, '标题#1');
     assert.equal(translator.cacheSize(), 1, 'AI title translation with useCache: false must not insert into thinking cache');
     const titleSysPrompt = aiRequests[0].messages.find(m => m.role === 'system')?.content || '';
+    const titleUserPrompt = aiRequests[0].messages.find(m => m.role === 'user')?.content || '';
     assert.match(titleSysPrompt, /short conversation title/i);
     assert.match(titleSysPrompt, /single line/i);
     assert.doesNotMatch(titleSysPrompt, /reasoning trace/i);
     assert.doesNotMatch(titleSysPrompt, /Should not appear in title system prompt/);
+    assert.doesNotMatch(titleUserPrompt, /Should not appear in title system prompt/);
     assert.equal(aiRequests[0].max_tokens, 256);
 
     // Larger aiConfig.maxTokens is clamped to 256 for kind: 'title'
@@ -745,8 +747,11 @@ test('createThinkingTranslator supports useCache: false and kind: title for free
     assert.equal(aiThinking.ok, true);
     assert.equal(aiThinking.cached, false);
     const thinkingSysPrompt = aiRequests[3].messages.find(m => m.role === 'system')?.content || '';
+    const thinkingUserPrompt = aiRequests[3].messages.find(m => m.role === 'user')?.content || '';
     assert.match(thinkingSysPrompt, /AI reasoning trace/i);
-    assert.match(thinkingSysPrompt, /Previous paragraph terminology/);
+    assert.doesNotMatch(thinkingSysPrompt, /Previous paragraph terminology/, 'Dynamic contextPrev must stay out of system prompt to preserve prompt caching');
+    assert.match(thinkingUserPrompt, /<prior_context>[\s\S]*Previous paragraph terminology[\s\S]*<\/prior_context>/);
+    assert.match(thinkingUserPrompt, /<translate>[\s\S]*Inspecting cache invariants across translation modes\.[\s\S]*<\/translate>/);
     assert.equal(aiRequests[3].max_tokens, 2048);
     assert.equal(translator.cacheSize(), 2);
   } finally {

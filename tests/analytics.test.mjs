@@ -8,7 +8,7 @@ import vm from 'node:vm';
 import { parseChecklist } from '../lib/progress.mjs';
 import { createPricingStore, estimateCost, parseOfficialPricing, parsePartnerPricing, resolveRate } from '../lib/pricing.mjs';
 import { createQuotaTracker } from '../lib/quota.mjs';
-import { requestEvents, resolveUsageDataDirs, usageDashboard } from '../lib/analytics.mjs';
+import { flushPendingAnalyticsWrites, requestEvents, resolveUsageDataDirs, usageDashboard } from '../lib/analytics.mjs';
 import { classifyCheckpoint, readDatabase } from '../lib/database.mjs';
 import { annotateCacheAnomalies, robustPeakTps, summarizeRequests } from '../lib/dashboard.mjs';
 import { startNativeIntegration } from '../lib/native-host.mjs';
@@ -1188,6 +1188,49 @@ test('workspace metadata extraction handles file/vscode-remote URIs, Windows pat
     assert.equal(persisted.files['conv-proj.db'].events[0].projectPath, '/work/projects/demo-repo');
     assert.equal(readDatabase(profile, 'conv-legacy', { force: true }).workspace, null);
   } finally {
+    rmSync(profile, { recursive: true, force: true });
+    rmSync(otherProfile, { recursive: true, force: true });
+  }
+});
+
+test('usageDashboard flushes incremental db-events-cache asynchronously and preserves deleted conversation history', async () => {
+  const profile = mkdtempSync(join(tmpdir(), 'agy-async-cache-'));
+  const otherProfile = mkdtempSync(join(tmpdir(), 'agy-async-cache-other-'));
+  try {
+    const baseSec = Math.floor(Date.now() / 1000) - 3600;
+    const initialDb = writeSyntheticConversationDb(profile, 'conv-seed', { requestId: 'req-seed', inTok: 100, sec: baseSec });
+    utimesSync(initialDb, baseSec, baseSec);
+
+    // Cold run creates v3 cache synchronously
+    const first = usageDashboard(profile, { includeCli: false, maxAgeMs: 0 });
+    assert.equal(first.totalRequests, 1);
+
+    // Add 10 new DBs so incremental flush threshold (>=10) triggers async chunked write
+    const addedDbs = [];
+    for (let i = 0; i < 10; i++) {
+      const p = writeSyntheticConversationDb(profile, `conv-batch-${i}`, { requestId: `req-batch-${i}`, inTok: 200 + i, sec: baseSec + 10 + i });
+      utimesSync(p, baseSec + 10 + i, baseSec + 10 + i);
+      addedDbs.push(p);
+    }
+    const second = usageDashboard(profile, { includeCli: false, maxAgeMs: 0 });
+    assert.equal(second.totalRequests, 11);
+    await flushPendingAnalyticsWrites();
+
+    const dbCachePath = join(profile, 'plugin_data', 'agy-powertools', 'db-events-cache.json');
+    const persisted = JSON.parse(readFileSync(dbCachePath, 'utf8'));
+    assert.equal(persisted.version, 3);
+    assert.equal(Object.keys(persisted.files).length, 11);
+    assert.equal(persisted.files['conv-batch-9.db'].events[0].id, 'req-batch-9');
+
+    // Deleting a recently added DB must retain its history inside usage-history-cache.json
+    rmSync(addedDbs[0]);
+    const afterDelete = usageDashboard(profile, { includeCli: false, maxAgeMs: 0 });
+    assert.equal(afterDelete.requests.some(r => r.id === 'req-batch-0'), true);
+    usageDashboard(otherProfile, { includeCli: false });
+    const coldReload = usageDashboard(profile, { includeCli: false, maxAgeMs: 0 });
+    assert.equal(coldReload.requests.some(r => r.id === 'req-batch-0'), true);
+  } finally {
+    await flushPendingAnalyticsWrites();
     rmSync(profile, { recursive: true, force: true });
     rmSync(otherProfile, { recursive: true, force: true });
   }

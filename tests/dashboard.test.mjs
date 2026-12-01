@@ -561,3 +561,31 @@ test('distributionProjects slices top-N by metric, collapses overflow under __ot
   assert.equal(byRequests[2].id, '__other__');
   assert.equal(byRequests[2].value, 5);
 });
+
+test('summarizeRequests computes non-buffered TTFT percentiles and annotateCacheAnomalies distinguishes reasoning effort tiers', () => {
+  const base = 1_700_100_000_000;
+  const reqs = [
+    { id: 't1', conversationId: 'c-tier', model: 'Gemini 4 Carbon (Medium)', timestampMs: base, inputTokens: 2000, cacheReadTokens: 20000, outputTokens: 200, ttftMs: 1000, streamingMs: 2000, durationMs: 3000, tpsMode: 'stream', status: 'success' },
+    // Switching reasoning tier Medium -> High naturally invalidates provider cache and must NOT be flagged as cleared
+    { id: 't2', conversationId: 'c-tier', model: 'Gemini 4 Carbon (High)', timestampMs: base + 20_000, inputTokens: 22000, cacheReadTokens: 0, outputTokens: 250, ttftMs: 2000, streamingMs: 3000, durationMs: 5000, tpsMode: 'stream', status: 'success' },
+    // Warm High request
+    { id: 't3', conversationId: 'c-tier', model: 'Gemini 4 Carbon (High)', timestampMs: base + 40_000, inputTokens: 1000, cacheReadTokens: 22000, outputTokens: 300, ttftMs: 3000, streamingMs: 3500, durationMs: 6500, tpsMode: 'stream', status: 'success' },
+    // Buffered tail flush (1707 tok in 800ms after 18s wait) should be excluded from TTFT percentiles
+    { id: 't4', conversationId: 'c-tier', model: 'Gemini 4 Carbon (High)', timestampMs: base + 60_000, inputTokens: 1000, cacheReadTokens: 22000, outputTokens: 1707, ttftMs: 18000, streamingMs: 800, durationMs: 18800, tpsMode: 'whole', status: 'success' },
+    // Same-tier wipeout 30s later MUST still be flagged as cleared
+    { id: 't5', conversationId: 'c-tier', model: 'Gemini 4 Carbon (High)', timestampMs: base + 90_000, inputTokens: 25000, cacheReadTokens: 0, outputTokens: 200, ttftMs: 4000, streamingMs: 2500, durationMs: 6500, tpsMode: 'stream', status: 'success' }
+  ];
+
+  const summary = summarizeRequests(reqs, { start: base - 1000, end: base + 200_000 });
+  assert.equal(summary.avgTtftMs, 2500);
+  assert.equal(summary.p50TtftMs, 2500);
+  assert.equal(summary.p90TtftMs, 3700);
+  const carbon = summary.models.find(m => m.id === 'gemini-4-carbon');
+  assert.equal(carbon.avgTtftMs, 2500);
+  assert.equal(carbon.p50TtftMs, 2500);
+  assert.equal(carbon.p90TtftMs, 3700);
+
+  const anomalies = annotateCacheAnomalies(reqs);
+  assert.equal(anomalies.has('t2'), false, 'Effort tier change (Medium -> High) must not trigger false cleared anomaly');
+  assert.equal(anomalies.get('t5')?.kind, 'cleared', 'Same-tier sudden 0% cache hit must still trigger cleared anomaly');
+});

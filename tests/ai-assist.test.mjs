@@ -4541,6 +4541,105 @@ test('Issue #201: LAN/NAS/remote http:// custom gateways work across listModels,
   ]);
 });
 
+test('TTFT P1: temperature negative cache skips repeat 400 RTTs, Anthropic long prompts attach cache_control with 400 fallback, and intent predictor guards reasoning models', async () => {
+  // 1. Shared fetcher caches temperature-unsupported (endpoint, model) after first 400 -> retry success
+  const tempBodies = [];
+  const sharedFetcher = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    tempBodies.push(body);
+    if (Object.hasOwn(body, 'temperature')) {
+      return makeJsonResponse({ error: { message: 'Unsupported parameter: temperature', param: 'temperature' } }, { status: 400 });
+    }
+    return makeJsonResponse({ choices: [{ message: { content: 'OK' } }] });
+  };
+  const firstOut = await completeText({
+    protocol: 'openai',
+    model: 'o3-mini',
+    prompt: 'First call',
+    temperature: 0.2,
+    apiKey: 'sk-cache',
+    fetcher: sharedFetcher
+  });
+  assert.equal(firstOut, 'OK');
+  assert.equal(tempBodies.length, 2);
+  const secondOut = await completeText({
+    protocol: 'openai',
+    model: 'o3-mini',
+    prompt: 'Second call',
+    temperature: 0.2,
+    apiKey: 'sk-cache',
+    fetcher: sharedFetcher
+  });
+  assert.equal(secondOut, 'OK');
+  assert.equal(tempBodies.length, 3, 'Second call must skip temperature immediately via negative cache (1 RTT instead of 2)');
+  assert.equal(Object.hasOwn(tempBodies[2], 'temperature'), false);
+
+  // 2. Anthropic long system prompt (>= 1024 chars) attaches cache_control and gracefully falls back on unsupported relays
+  const longSys = 'System guideline sentence for prompt caching verification. '.repeat(25);
+  assert.ok(longSys.length >= 1024);
+  const anthBodies = [];
+  const anthRes = await completeAgentTurn({
+    protocol: 'anthropic',
+    baseUrl: 'https://relay.example.com/v1',
+    model: 'claude-sonnet-4-5',
+    apiKey: 'sk-ant',
+    systemPrompt: longSys,
+    messages: [{ role: 'user', content: 'Hello' }],
+    stream: false,
+    fetcher: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      anthBodies.push(body);
+      if (Array.isArray(body.system)) {
+        return makeJsonResponse({ error: { message: 'Unsupported field cache_control on relay' } }, { status: 400 });
+      }
+      return makeJsonResponse({ id: 'msg_1', content: [{ type: 'text', text: 'Fallback OK' }], usage: { input_tokens: 10, output_tokens: 4 } });
+    }
+  });
+  assert.equal(anthRes.ok, true, anthRes.error);
+  assert.equal(anthRes.text, 'Fallback OK');
+  assert.equal(anthBodies.length, 2);
+  assert.equal(anthBodies[0].system[0].cache_control.type, 'ephemeral');
+  assert.equal(typeof anthBodies[1].system, 'string');
+
+  // 3. Intent predictor sends thinkingBudget: 0 for gemini-2.5-flash and raises maxTokens for reasoning models
+  const predictor = createIntentPredictor();
+  let gemPayload = null;
+  await predictor.predict({
+    conversationId: 'c-gem',
+    turnId: 't-1',
+    language: 'zh-CN',
+    turns: [{ user: 'Check build', assistant: 'Build succeeded.' }],
+    aiConfig: {
+      provider: 'gemini',
+      model: 'gemini-2.5-flash',
+      apiKey: 'AIza-test',
+      fetcher: async (_url, init) => {
+        gemPayload = JSON.parse(init.body);
+        return makeJsonResponse({ candidates: [{ content: { parts: [{ text: '运行测试' }] } }] });
+      }
+    }
+  });
+  assert.equal(gemPayload.generationConfig.thinkingConfig.thinkingBudget, 0);
+
+  let reasonPayload = null;
+  await predictor.predict({
+    conversationId: 'c-o3',
+    turnId: 't-1',
+    language: 'zh-CN',
+    turns: [{ user: 'Check build', assistant: 'Build succeeded.' }],
+    aiConfig: {
+      provider: 'openai',
+      model: 'gpt-5',
+      apiKey: 'sk-test',
+      fetcher: async (_url, init) => {
+        reasonPayload = JSON.parse(init.body);
+        return makeJsonResponse({ choices: [{ message: { content: '继续测试' } }] });
+      }
+    }
+  });
+  assert.equal(reasonPayload.max_tokens, 1024);
+});
+
 // ============================================================================
 // 6. Repository rule: 0 middle dot characters across all owned files
 // ============================================================================
