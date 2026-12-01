@@ -8,7 +8,7 @@ import vm from 'node:vm';
 import { parseChecklist } from '../lib/progress.mjs';
 import { createPricingStore, estimateCost, parseOfficialPricing, parsePartnerPricing, resolveRate } from '../lib/pricing.mjs';
 import { createQuotaTracker } from '../lib/quota.mjs';
-import { requestEvents, resolveUsageDataDirs, usageDashboard } from '../lib/analytics.mjs';
+import { flushPendingAnalyticsWrites, requestEvents, resolveUsageDataDirs, usageDashboard } from '../lib/analytics.mjs';
 import { classifyCheckpoint, readDatabase } from '../lib/database.mjs';
 import { annotateCacheAnomalies, robustPeakTps, summarizeRequests } from '../lib/dashboard.mjs';
 import { startNativeIntegration } from '../lib/native-host.mjs';
@@ -1233,6 +1233,79 @@ test('workspace metadata extraction handles file/vscode-remote URIs, Windows pat
     assert.equal(persisted.files['conv-proj.db'].events[0].projectPath, '/work/projects/demo-repo');
     assert.equal(readDatabase(profile, 'conv-legacy', { force: true }).workspace, null);
   } finally {
+    rmSync(profile, { recursive: true, force: true });
+    rmSync(otherProfile, { recursive: true, force: true });
+  }
+});
+
+test('usageDashboard hardens async chunked cache flushes against cacheKey switches, sync force races, deleted DBs, and shutdown hooks', async () => {
+  const profile = mkdtempSync(join(tmpdir(), 'agy-async-harden-'));
+  const otherProfile = mkdtempSync(join(tmpdir(), 'agy-async-harden-other-'));
+  try {
+    const baseSec = Math.floor(Date.now() / 1000) - 3600;
+    const seedDb = writeSyntheticConversationDb(profile, 'conv-seed', { requestId: 'req-seed', inTok: 100, sec: baseSec });
+    utimesSync(seedDb, baseSec, baseSec);
+
+    // Cold run creates v3 cache synchronously
+    assert.equal(usageDashboard(profile, { includeCli: false, maxAgeMs: 0 }).totalRequests, 1);
+
+    // 1. Trigger async chunked write (>=10 new DBs), then immediately switch cacheKey before setImmediate runs.
+    // The cancelled async write must NOT overwrite db-events-cache.json with empty files: {}.
+    const batchDbs = [];
+    for (let i = 0; i < 10; i++) {
+      const p = writeSyntheticConversationDb(profile, `conv-batch-${i}`, { requestId: `req-batch-${i}`, inTok: 200 + i, sec: baseSec + 10 + i });
+      utimesSync(p, baseSec + 10 + i, baseSec + 10 + i);
+      batchDbs.push(p);
+    }
+    assert.equal(usageDashboard(profile, { includeCli: false, maxAgeMs: 0 }).totalRequests, 11);
+    usageDashboard(otherProfile, { includeCli: false, maxAgeMs: 0 });
+    await flushPendingAnalyticsWrites({ timeoutMs: 0 });
+
+    const pluginDataDir = join(profile, 'plugin_data', 'agy-powertools');
+    const dbCachePath = join(pluginDataDir, 'db-events-cache.json');
+    const afterSwitchCache = JSON.parse(readFileSync(dbCachePath, 'utf8'));
+    assert.equal(afterSwitchCache.version, 3);
+    assert.ok(Object.keys(afterSwitchCache.files).length >= 1, 'Switching cacheKey must never clobber db-events-cache.json to empty files: {}');
+
+    // 2. Trigger async chunked write cleanly and verify full flush + zero leftover .tmp files
+    const secondDbs = [];
+    for (let i = 10; i < 20; i++) {
+      const p = writeSyntheticConversationDb(profile, `conv-batch-${i}`, { requestId: `req-batch-${i}`, inTok: 200 + i, sec: baseSec + 10 + i });
+      utimesSync(p, baseSec + 10 + i, baseSec + 10 + i);
+      secondDbs.push(p);
+    }
+    assert.equal(usageDashboard(profile, { includeCli: false, maxAgeMs: 0 }).totalRequests, 21);
+    await flushPendingAnalyticsWrites({ timeoutMs: 0 });
+    const afterAsync = JSON.parse(readFileSync(dbCachePath, 'utf8'));
+    assert.equal(Object.keys(afterAsync.files).length, 21);
+    assert.equal(afterAsync.files['conv-batch-19.db'].events[0].id, 'req-batch-19');
+
+    // 3. Interleave async chunked flush with immediate synchronous force:true update; newest force data must win
+    for (let i = 20; i < 30; i++) {
+      const p = writeSyntheticConversationDb(profile, `conv-batch-${i}`, { requestId: `req-batch-${i}`, inTok: 200 + i, sec: baseSec + 10 + i });
+      utimesSync(p, baseSec + 10 + i, baseSec + 10 + i);
+    }
+    usageDashboard(profile, { includeCli: false, maxAgeMs: 0 });
+    writeSyntheticConversationDb(profile, 'conv-seed', { requestId: 'req-seed-forced', inTok: 999, sec: baseSec });
+    utimesSync(seedDb, baseSec, baseSec);
+    usageDashboard(profile, { includeCli: false, force: true });
+    await flushPendingAnalyticsWrites({ timeoutMs: 0 });
+    const afterForceRace = JSON.parse(readFileSync(dbCachePath, 'utf8'));
+    assert.equal(afterForceRace.files['conv-seed.db'].events[0].id, 'req-seed-forced');
+    assert.equal(afterForceRace.files['conv-seed.db'].events[0].inputTokens, 999);
+
+    // 4. Deleting a recently added DB preserves its history in usage-history-cache.json across cold reload
+    rmSync(batchDbs[0]);
+    assert.equal(usageDashboard(profile, { includeCli: false, maxAgeMs: 0 }).requests.some(r => r.id === 'req-batch-0'), true);
+    usageDashboard(otherProfile, { includeCli: false });
+    assert.equal(usageDashboard(profile, { includeCli: false, maxAgeMs: 0 }).requests.some(r => r.id === 'req-batch-0'), true);
+
+    // 5. Verify sidecar shutdown hooks wire flushPendingAnalyticsWrites
+    const mainSrc = readFileSync(new URL('../sidecars/inspector/main.mjs', import.meta.url), 'utf8');
+    assert.match(mainSrc, /flushPendingAnalyticsWrites/);
+    assert.match(mainSrc, /serveRuntime\([\s\S]*stop:\s*stopWithFlush/);
+  } finally {
+    await flushPendingAnalyticsWrites({ timeoutMs: 0 });
     rmSync(profile, { recursive: true, force: true });
     rmSync(otherProfile, { recursive: true, force: true });
   }

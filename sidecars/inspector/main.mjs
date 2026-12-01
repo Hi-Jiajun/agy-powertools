@@ -2,6 +2,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAppDataDir, listRecentConversations, resolveConversationId, parseSessionData, exportTranscript } from '../../lib/session-parser.mjs';
+import { flushPendingAnalyticsWrites } from '../../lib/analytics.mjs';
 import { startNativeIntegration } from '../../lib/native-host.mjs';
 import { serveRuntime } from '../../lib/runtime-control.mjs';
 import { installationPaths } from '../../lib/lifecycle.mjs';
@@ -209,6 +210,23 @@ if (isDirectRun) {
     isOfficePreviewEnabled: () => !remoteSsh && Boolean(settings.get().enabled && settings.get().officePreview)
   }).catch(() => async () => {});
   sidecarOrigin = closeWebUi.origin || '';
-  const close = await serveRuntime({ directory: join(paths.data, 'runtime'), version, stop, health: stop.health });
-  for (const event of ['SIGINT', 'SIGTERM']) process.on(event, async () => { await stop(); await closeWebUi(); await close(); process.exit(0); });
+  const stopWithFlush = async opts => {
+    try {
+      await stop(opts);
+    } finally {
+      await flushPendingAnalyticsWrites({ timeoutMs: 2000 });
+    }
+  };
+  const close = await serveRuntime({ directory: join(paths.data, 'runtime'), version, stop: stopWithFlush, health: stop.health });
+  let shuttingDown = false;
+  for (const event of ['SIGINT', 'SIGTERM']) {
+    process.on(event, async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      await stopWithFlush();
+      await closeWebUi();
+      await close();
+      process.exit(0);
+    });
+  }
 }

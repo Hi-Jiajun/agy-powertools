@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { atomicWriteFile, atomicWriteJson } from '../lib/atomic-fs.mjs';
+import { atomicRenameAsync, atomicWriteFile, atomicWriteJson } from '../lib/atomic-fs.mjs';
 import { createSettingsStore } from '../lib/settings.mjs';
 import { createAiProvidersStore } from '../lib/ai-providers-store.mjs';
 import { createUpdateCheckStore } from '../lib/updates.mjs';
@@ -116,4 +116,51 @@ test('atomicWriteFile enforces mode 0o600, supports Buffer and compact JSON, and
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('atomicRenameAsync retries Windows EPERM/EBUSY errors, honors shouldAbort, and fails fast on non-Windows', async () => {
+  // 1. Retries transient EPERM and EBUSY on win32 before succeeding
+  let attempts = 0;
+  const winRes = await atomicRenameAsync('a.tmp', 'a.json', {
+    platform: 'win32',
+    maxWaitMs: 1000,
+    renameFn: async () => {
+      attempts += 1;
+      if (attempts === 1) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+      if (attempts === 2) throw Object.assign(new Error('perm'), { code: 'EPERM' });
+    }
+  });
+  assert.deepEqual(winRes, { renamed: true, aborted: false });
+  assert.equal(attempts, 3);
+
+  // 2. Honors shouldAbort during backoff without calling rename again
+  let abortAttempts = 0;
+  let aborted = false;
+  const abortedRes = await atomicRenameAsync('b.tmp', 'b.json', {
+    platform: 'win32',
+    maxWaitMs: 1000,
+    shouldAbort: () => aborted,
+    renameFn: async () => {
+      abortAttempts += 1;
+      aborted = true;
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    }
+  });
+  assert.deepEqual(abortedRes, { renamed: false, aborted: true });
+  assert.equal(abortAttempts, 1);
+
+  // 3. Does not retry EBUSY on non-Windows platforms
+  let linuxAttempts = 0;
+  await assert.rejects(
+    () => atomicRenameAsync('c.tmp', 'c.json', {
+      platform: 'linux',
+      maxWaitMs: 1000,
+      renameFn: async () => {
+        linuxAttempts += 1;
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+      }
+    }),
+    err => err.code === 'EBUSY'
+  );
+  assert.equal(linuxAttempts, 1);
 });
