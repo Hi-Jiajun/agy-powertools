@@ -8,7 +8,7 @@ import { installationPaths } from '../../lib/lifecycle.mjs';
 import { createSettingsStore, DEFAULT_SETTINGS } from '../../lib/settings.mjs';
 import { createExchangeRateStore } from '../../lib/pricing.mjs';
 import { configureLaunchers, createColdStartRelaunchCoordinator, isRemoteSshEnvironment, manualLaunchCommand, maybePromptPostUpdateRelaunch, recordDebugPortReady, recordProxyReady, resetProxyAutoRelaunchCircuit, scheduleRelaunchWithDebugPort, verifyRelaunchStarted } from '../../lib/launcher.mjs';
-import { checkProxyPortOpen, inspectProxyRuntime } from '../../lib/proxy.mjs';
+import { checkProxyPortOpen, destroyProxyPools, inspectProxyRuntime } from '../../lib/proxy.mjs';
 import { startSidecarWebUi } from '../../lib/sidecar-ui.mjs';
 import { createLocalHtmlPreviewStore } from '../../lib/local-html-preview.mjs';
 import { checkForUpdates } from '../../lib/updates.mjs';
@@ -209,6 +209,23 @@ if (isDirectRun) {
     isOfficePreviewEnabled: () => !remoteSsh && Boolean(settings.get().enabled && settings.get().officePreview)
   }).catch(() => async () => {});
   sidecarOrigin = closeWebUi.origin || '';
-  const close = await serveRuntime({ directory: join(paths.data, 'runtime'), version, stop, health: stop.health });
-  for (const event of ['SIGINT', 'SIGTERM']) process.on(event, async () => { await stop(); await closeWebUi(); await close(); process.exit(0); });
+  const stopWithCleanup = async opts => {
+    try {
+      await stop(opts);
+    } finally {
+      destroyProxyPools();
+    }
+  };
+  const close = await serveRuntime({ directory: join(paths.data, 'runtime'), version, stop: stopWithCleanup, health: stop.health });
+  let shuttingDown = false;
+  for (const event of ['SIGINT', 'SIGTERM']) {
+    process.on(event, async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      await stopWithCleanup();
+      await closeWebUi();
+      await close();
+      process.exit(0);
+    });
+  }
 }

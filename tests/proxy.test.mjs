@@ -11,6 +11,8 @@ import {
   checkProxyPortOpen,
   chromiumProxyArgs,
   createProxyFetcher,
+  destroyProxyPools,
+  getProxyPoolStats,
   httpsGetThroughProxy,
   httpsRequestThroughProxy,
   inspectProxyRuntime,
@@ -1029,5 +1031,191 @@ test('proxy URL normalization preserves password-only auth, maskProxyUrl always 
   } finally {
     await new Promise(resolve => fakeHttpProxy.close(resolve));
     await new Promise(resolve => fakeSocksProxy.close(resolve));
+  }
+});
+
+test('hardened proxy Keep-Alive pool reuses tunnels, protects queued active streams, avoids listener leaks, retires LRU gracefully, isolates probes, and never retries POST', async () => {
+  const hostnames = ['pool-main.example.test', ...Array.from({ length: 34 }, (_, i) => `lru-${i}.example.test`)];
+  const { key, cert } = createSelfSignedCert(hostnames);
+  let postHits = 0;
+  let getHits = 0;
+  let dropNextReusedConnection = false;
+  let activeSlowStreamRelease = null;
+  let activeSlowStreamStarted = null;
+  const slowStreamStartedPromise = new Promise(resolve => { activeSlowStreamStarted = resolve; });
+
+  const httpsServer = await listenHttps({ key, cert }, (req, res) => {
+    if (req.url === '/drop-once' && dropNextReusedConnection) {
+      dropNextReusedConnection = false;
+      if (req.method === 'POST') postHits += 1;
+      else getHits += 1;
+      req.socket.destroy();
+      return;
+    }
+    if (req.url === '/slow-stream') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', Connection: 'keep-alive' });
+      res.write('data: chunk-1\n\n');
+      setTimeout(() => {
+        if (!res.destroyed) {
+          res.write('data: chunk-2\n\n');
+          res.end();
+        }
+      }, 220);
+      return;
+    }
+    if (req.url === '/hold-stream') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', Connection: 'keep-alive' });
+      res.write('data: open\n\n');
+      activeSlowStreamStarted?.();
+      activeSlowStreamRelease = () => {
+        if (!res.destroyed) {
+          res.write('data: done\n\n');
+          res.end();
+        }
+      };
+      return;
+    }
+    if (req.method === 'POST') postHits += 1;
+    else getHits += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'keep-alive' });
+    res.end(JSON.stringify({ ok: true, method: req.method, path: req.url }));
+  });
+
+  let connectCount = 0;
+  const httpProxy = await listenTcp(clientSocket => {
+    let buf = Buffer.alloc(0);
+    const onData = chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      const idx = buf.indexOf('\r\n\r\n');
+      if (idx === -1) return;
+      clientSocket.off('data', onData);
+      const firstLine = buf.subarray(0, idx).toString('utf8').split('\r\n')[0];
+      const match = firstLine.match(/^CONNECT\s+([^:\s]+):(\d+)\s+HTTP\/1\.[01]$/i);
+      if (!match) { clientSocket.destroy(); return; }
+      connectCount += 1;
+      const upstream = net.connect({ host: '127.0.0.1', port: Number(match[2]) }, () => {
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        const rest = buf.subarray(idx + 4);
+        if (rest.length) upstream.write(rest);
+        clientSocket.pipe(upstream);
+        upstream.pipe(clientSocket);
+      });
+      upstream.on('error', () => clientSocket.destroy());
+      clientSocket.on('error', () => upstream.destroy());
+    };
+    clientSocket.on('data', onData);
+  });
+
+  try {
+    destroyProxyPools();
+    const proxyUrl = `http://127.0.0.1:${httpProxy.port}`;
+    const mainUrl = `https://pool-main.example.test:${httpsServer.port}`;
+    const tlsOptions = { ca: cert };
+
+    // 1. Tunnel reuse + zero 'close' listener leak across 15 sequential requests
+    let reusedSock = null;
+    let initialIdleCloseListeners = null;
+    for (let i = 0; i < 15; i++) {
+      const r = await httpsRequestThroughProxy(`${mainUrl}/ping?i=${i}`, proxyUrl, { tlsOptions, timeoutMs: 5000 });
+      const sock = r.body.socket;
+      assert.deepEqual(await r.json(), { ok: true, method: 'GET', path: `/ping?i=${i}` });
+      if (!reusedSock) {
+        reusedSock = sock;
+        initialIdleCloseListeners = reusedSock.listenerCount('close');
+      } else {
+        assert.equal(sock, reusedSock, 'Sequential requests must reuse the pooled TLS socket');
+      }
+    }
+    assert.equal(connectCount, 1, '15 sequential requests must share 1 CONNECT handshake');
+    assert.equal(
+      reusedSock.listenerCount('close'),
+      initialIdleCloseListeners,
+      'Reusing a pooled socket must not accumulate duplicate close listeners'
+    );
+
+    // 2. Queued concurrency (> maxSockets=6) with short idleTimeoutMs (80ms) must NEVER kill active 220ms streams
+    const streamResults = await Promise.all(
+      Array.from({ length: 10 }, async () => {
+        const r = await httpsRequestThroughProxy(`${mainUrl}/slow-stream`, proxyUrl, {
+          tlsOptions,
+          timeoutMs: 5000,
+          idleTimeoutMs: 80
+        });
+        return r.text();
+      })
+    );
+    for (const body of streamResults) {
+      assert.equal(body, 'data: chunk-1\n\ndata: chunk-2\n\n');
+    }
+
+    // 3. Stale reused-socket retry: GET retries once and succeeds, while POST NEVER retries (no duplicate billing)
+    destroyProxyPools();
+    const warm1 = await httpsRequestThroughProxy(`${mainUrl}/ping`, proxyUrl, { tlsOptions, timeoutMs: 5000 });
+    await warm1.json();
+    getHits = 0;
+    dropNextReusedConnection = true;
+    const retriedGet = await httpsRequestThroughProxy(`${mainUrl}/drop-once`, proxyUrl, { tlsOptions, timeoutMs: 5000 });
+    assert.deepEqual(await retriedGet.json(), { ok: true, method: 'GET', path: '/drop-once' });
+    assert.equal(getHits, 2, 'Idempotent GET should retry once on a stale reused socket');
+
+    const warm2 = await httpsRequestThroughProxy(`${mainUrl}/ping`, proxyUrl, { tlsOptions, timeoutMs: 5000 });
+    await warm2.json();
+    postHits = 0;
+    dropNextReusedConnection = true;
+    await assert.rejects(
+      () => httpsRequestThroughProxy(`${mainUrl}/drop-once`, proxyUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: 'charge once' }),
+        tlsOptions,
+        timeoutMs: 5000
+      }),
+      /socket hang up|ECONNRESET|EPIPE/i
+    );
+    assert.equal(postHits, 1, 'Non-idempotent POST must NEVER silently retry after sending bytes');
+
+    // 4. LRU eviction beyond 32 origins must NOT interrupt an active stream on the oldest agent
+    destroyProxyPools();
+    const holdRes = await httpsRequestThroughProxy(`https://lru-0.example.test:${httpsServer.port}/hold-stream`, proxyUrl, {
+      tlsOptions,
+      timeoutMs: 5000
+    });
+    const holdTextPromise = holdRes.text();
+    await slowStreamStartedPromise;
+    // Open 33 more origins so the pool exceeds PROXY_POOL_MAX_AGENTS (32)
+    for (let i = 1; i <= 33; i++) {
+      const r = await httpsRequestThroughProxy(`https://lru-${i}.example.test:${httpsServer.port}/ping`, proxyUrl, {
+        tlsOptions,
+        timeoutMs: 5000
+      });
+      await r.json();
+    }
+    assert.ok(getProxyPoolStats().activeAgents <= 32, 'Pool size must stay bounded at 32 agents');
+    activeSlowStreamRelease?.();
+    assert.equal(await holdTextPromise, 'data: open\n\ndata: done\n\n', 'Active stream must complete cleanly even under LRU pressure');
+
+    // 5. Probe with keepAlive: false (as used by verifyProxyCandidate) must not disturb an existing pooled socket
+    destroyProxyPools();
+    connectCount = 0;
+    const baseReq = await httpsRequestThroughProxy(`${mainUrl}/ping`, proxyUrl, { tlsOptions, timeoutMs: 5000 });
+    const pooledSock = baseReq.body.socket;
+    await baseReq.json();
+    const probeRes = await httpsRequestThroughProxy(`${mainUrl}/ping`, proxyUrl, {
+      method: 'HEAD',
+      keepAlive: false,
+      tlsOptions,
+      timeoutMs: 5000
+    });
+    await probeRes.body.cancel();
+    probeRes.body.socket?.destroy();
+    assert.equal(pooledSock.destroyed, false, 'Destroying a keepAlive:false probe socket must not destroy pooled sockets');
+    const afterProbe = await httpsRequestThroughProxy(`${mainUrl}/ping`, proxyUrl, { tlsOptions, timeoutMs: 5000 });
+    assert.equal(afterProbe.body.socket, pooledSock);
+    await afterProbe.json();
+    assert.equal(connectCount, 2, '1 pooled CONNECT + 1 isolated probe CONNECT only');
+  } finally {
+    destroyProxyPools();
+    await httpProxy.close();
+    await httpsServer.close();
   }
 });
