@@ -3232,3 +3232,453 @@ test('project and link menus localize across all packs without changing response
   context.__agyLocalization.dispose();
   assert.equal(linkItems[0].textContent, 'Copy Link');
 });
+
+test('recent Antigravity sidebar menus, display options, tabs, settings, and dynamic patterns localize across all 13 languages with strict scoping', () => {
+  const source = readFileSync('lib/native-i18n.js', 'utf8');
+  const recentPairs = vm.runInNewContext(
+    source.slice(source.indexOf('const recentNativePairs'), source.indexOf('pairs.push(...linkMenuPairs')) + ';recentNativePairs'
+  );
+  const recentMenuOnly = vm.runInNewContext(
+    source.slice(source.indexOf('const recentMenuOnlyLabels'), source.indexOf('const menuOnlyLabels=')) + ';recentMenuOnlyLabels'
+  );
+  const forbiddenDot = /[\u00b7\u2022\u2027\u30fb]/u;
+  const cjkRe = /[\u4e00-\u9fff]/;
+
+  const matchesSelector = (sel, area) => Boolean(area) && String(sel || '').split(',').some(part => part.trim() === area);
+  const makeNode = (text, area = '') => ({
+    nodeType: 3,
+    nodeValue: text,
+    isConnected: true,
+    parentElement: { closest: sel => matchesSelector(sel, area) ? {} : null }
+  });
+  const makeEl = (initialAttrs, area = '') => {
+    const attrs = new Map(Object.entries(initialAttrs));
+    return {
+      nodeType: 1,
+      isConnected: true,
+      closest: sel => matchesSelector(sel, area) ? {} : null,
+      getAttribute: key => attrs.has(key) ? attrs.get(key) : null,
+      setAttribute: (key, value) => attrs.set(key, String(value)),
+      hasAttribute: key => attrs.has(key),
+      removeAttribute: key => attrs.delete(key)
+    };
+  };
+
+  const sidebarMenuSamples = [
+    'Pin Entire Project', 'Pin Entire Workspace', 'Unpin Project', 'Unpin Workspace',
+    'Move to Project', 'Remove from Split', 'Archive Project', 'Delete Workspace',
+    'Hide', 'Move Up', 'Move Down', 'Resolve', 'View Debug',
+    'Inbox Mode', 'Working Section', 'Auto-Resolve', '3 days', 'Any time',
+    'Manual Order', 'Sort Workspaces', 'File', 'Only Unread', 'Only Archived', 'Repo', 'Subtitle',
+    'Pin Tab', 'Keep Open', 'Close Other Tabs'
+  ];
+  const menuNodes = sidebarMenuSamples.map(label => makeNode(label, '[role="menu"]'));
+  const tooltipMenuOnlyNodes = [
+    makeNode('Resolve', '[role="tooltip"]'),
+    makeNode('Hide', '[role="tooltip"]'),
+    makeNode('Keep Open', '[role="tooltip"]')
+  ];
+  const proseMenuOnlyNodes = recentMenuOnly.map(label => makeNode(label, ''));
+  const codeMenuNodes = ['Pin Entire Project', 'Hide', 'Uncommitted', 'Branch', 'Resolve', 'Bundles', 'Changes', 'For Turn', 'Unread', 'Canceling', 'Stalled', 'last seen 5m ago'].map(label => makeNode(label, 'code'));
+  const responseBodyProtectedNodes = [
+    makeNode('last seen 5m ago', '[data-markdown-root]'),
+    makeNode('last seen 2h ago', '[data-testid="planner-response-text"]'),
+    makeNode('last seen 3d ago', '.post-body'),
+    makeNode('Bundles', '[data-markdown-root]'),
+    makeNode('Changes', '[data-testid="planner-response-text"]'),
+    makeNode('For Turn', '[data-markdown-root]'),
+    makeNode('Unread', '[data-markdown-root]'),
+    makeNode('Canceling', '[data-testid="planner-response-text"]'),
+    makeNode('Stalled', '.post-body')
+  ];
+  const recentControlOnly = ['Uncommitted', 'Branch', 'Inbox', 'Resolved', 'Standalone', 'Themes'];
+  const controlControlNodes = [
+    makeNode('Uncommitted', '[role="tab"]'),
+    makeNode('Branch', '[role="listbox"]'),
+    makeNode('Inbox', 'button'),
+    makeNode('Resolved', 'button'),
+    makeNode('Standalone', '[role="combobox"]'),
+    makeNode('Themes', '[role="menuitemcheckbox"]')
+  ];
+  const standaloneListboxNode = makeNode('Standalone', '[role="listbox"]');
+  const proseControlNodes = recentControlOnly.map(label => makeNode(label, ''));
+  const dynSamples = [
+    'Show 5 More',
+    'Select Sidebar Item 3',
+    'Move to Group: Backend',
+    'All changes since main',
+    'All changes since the branch point',
+    '1 task running',
+    '3 tasks running',
+    '1 pinned conversation',
+    '4 pinned conversations',
+    'Version 2.37.0',
+    'last seen 1s ago',
+    'last seen 15s ago',
+    'last seen 1m ago',
+    'last seen 5m ago',
+    'last seen 5m  ago',
+    'last seen 1h ago',
+    'last seen 2h ago',
+    'last seen 1d ago',
+    'last seen 3d ago'
+  ];
+  const dynNodes = [
+    makeNode('Show 5 More', ''),
+    makeNode('Select Sidebar Item 3', ''),
+    makeNode('Move to Group: Backend', '[role="menu"]'),
+    makeNode('All changes since main', ''),
+    makeNode('All changes since the branch point', ''),
+    makeNode('1 task running', ''),
+    makeNode('3 tasks running', ''),
+    makeNode('1 pinned conversation', ''),
+    makeNode('4 pinned conversations', ''),
+    makeNode('Version 2.37.0', ''),
+    makeNode('last seen 1s ago', ''),
+    makeNode('last seen 15s ago', ''),
+    makeNode('last seen 1m ago', ''),
+    makeNode('last seen 5m ago', ''),
+    makeNode('last seen 5m  ago', ''),
+    makeNode('last seen 1h ago', ''),
+    makeNode('last seen 2h ago', ''),
+    makeNode('last seen 1d ago', ''),
+    makeNode('last seen 3d ago', '')
+  ];
+  const visibleV237Nodes = [
+    makeNode('Continue as a New Conversation', '[role="tooltip"]'),
+    makeNode('Cannot continue as a new conversation during Battle Mode — end the battle first', '[role="tooltip"]'),
+    makeNode("Cannot continue a subagent's side question as a new conversation", '[role="tooltip"]'),
+    makeNode('Cannot continue as a new conversation while side question is running', '[role="tooltip"]'),
+    makeNode('All caught up', ''),
+    makeNode('Unread', ''),
+    makeNode('Ready to review', ''),
+    makeNode('Canceling', ''),
+    makeNode('Stalled', ''),
+    makeNode('For Turn', ''),
+    makeNode('Changes', ''),
+    makeNode('Bundles', ''),
+    makeNode('Local Checkout', ''),
+    makeNode('New Worktree', ''),
+    makeNode('Restore Conversation', '[role="tooltip"]'),
+    makeNode('Match Case (Aa)', '[role="tooltip"]')
+  ];
+  const allNodes = [
+    ...menuNodes,
+    ...tooltipMenuOnlyNodes,
+    ...proseMenuOnlyNodes,
+    ...codeMenuNodes,
+    ...responseBodyProtectedNodes,
+    ...controlControlNodes,
+    standaloneListboxNode,
+    ...proseControlNodes,
+    ...dynNodes,
+    ...visibleV237Nodes
+  ];
+
+  const tooltipEl = makeEl({ title: 'Locked while grouped by Status', placeholder: 'Search settings' }, '');
+  const newTabInputEl = makeEl({ placeholder: 'Search tabs, files and more' }, '');
+  const draftEl = makeEl({ title: 'Unsent draft' }, '');
+  const menuTitleEl = makeEl({ title: 'Hide' }, '[role="menu"]');
+  const plainTitleEl = makeEl({ title: 'Hide' }, '');
+  const allAttrEls = [tooltipEl, newTabInputEl, draftEl, menuTitleEl, plainTitleEl];
+
+  const doc = {
+    nodeType: 9,
+    createTreeWalker() { let i = 0; return { nextNode: () => allNodes[i++] || null }; },
+    querySelectorAll: () => allAttrEls
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    NodeFilter: { SHOW_TEXT: 4 },
+    MutationObserver: class { observe() {} disconnect() {} },
+    __agyToZhTw: toZhTw,
+    __agyInitialSettings: { language: 'zh-CN' }
+  });
+  vm.runInContext(source, ctx);
+  const { t, tAttr } = ctx.__agyI18n;
+
+  assert.equal(toZhTw('按状态分组时已锁定排序'), '按狀態分組時已鎖定排序');
+  assert.equal(toZhTw('全部处理完毕'), '全部處理完畢');
+  assert.equal(t('Save audio recordings', 'zh-TW'), '儲存音訊錄製');
+  assert.equal(t('Pin Entire Project', 'zh-CN'), '置顶整个项目');
+  assert.equal(t('Pin Entire Project', 'zh-TW'), '置頂整個專案');
+  assert.equal(t('Continue as a New Conversation', 'zh-CN'), '作为新会话继续');
+  assert.equal(t('Search tabs, files and more', 'zh-CN'), '搜索标签页、文件及更多');
+  assert.equal(t('Show 5 More', 'zh-CN'), '显示其余 5 项');
+  assert.equal(t('Select Sidebar Item 3', 'zh-CN'), '切换到侧栏第 3 项');
+  assert.equal(t('Move to Group: Backend', 'zh-CN'), '移动到分组：Backend');
+  assert.equal(t('All changes since main', 'zh-CN'), '自 main 以来的全部更改');
+  assert.equal(t('All changes since the branch point', 'zh-CN'), '自创建分支以来的全部更改');
+  assert.equal(t('1 task running', 'zh-CN'), '1 个任务运行中');
+  assert.equal(t('3 tasks running', 'zh-TW'), '3 個任務執行中');
+  assert.equal(t('4 pinned conversations', 'zh-CN'), '4 个置顶会话');
+  assert.equal(t('Version 2.37.0', 'zh-CN'), '版本 2.37.0');
+  assert.equal(t('last seen 15s ago', 'zh-CN'), '15 秒前活跃');
+  assert.equal(t('last seen 5m ago', 'zh-CN'), '5 分钟前活跃');
+  assert.equal(t('last seen 5m ago', 'zh-TW'), '5 分鐘前活躍');
+  assert.equal(t('last seen 2h ago', 'zh-CN'), '2 小时前活跃');
+  assert.equal(t('last seen 2h ago', 'zh-TW'), '2 小時前活躍');
+  assert.equal(t('last seen 3d ago', 'zh-CN'), '3 天前活跃');
+  assert.equal(t('last seen 3d ago', 'zh-TW'), '3 天前活躍');
+
+  for (const lang of SUPPORTED_LANGUAGES) {
+    const pack = getLocalePack(lang);
+    ctx.__agyLocalePack = pack;
+    ctx.__agyLocalization.apply(lang, false, true);
+
+    for (const [en, zh] of recentPairs) {
+      const translated = t(en, lang);
+      assert.ok(translated && translated.trim(), `${lang}: empty translation for ${en}`);
+      assert.doesNotMatch(translated, forbiddenDot, `${lang}: forbidden dot in ${en}`);
+      if (lang === 'zh-CN') assert.equal(translated, zh);
+      if (lang === 'zh-TW') assert.equal(translated, toZhTw(zh));
+      if (lang === 'en') assert.equal(translated, en);
+      if (lang !== 'en' && !(lang === 'vi' && en === 'Workspace + Worktree')) {
+        assert.notEqual(translated, en, `${lang}: untranslated ${en}`);
+      }
+      if (!lang.startsWith('zh-') && lang !== 'ja') {
+        assert.doesNotMatch(translated, cjkRe, `${lang}: stray CJK in ${en}`);
+      }
+      if (lang !== 'ja') assert.doesNotMatch(translated, /[\u3040-\u30ff]/, `${lang}: stray kana in ${en}`);
+      if (lang !== 'ko') assert.doesNotMatch(translated, /[\uac00-\ud7af]/, `${lang}: stray Hangul in ${en}`);
+      if (lang !== 'ru') assert.doesNotMatch(translated, /[\u0400-\u04ff]/, `${lang}: stray Cyrillic in ${en}`);
+      if (lang !== 'th') assert.doesNotMatch(translated, /[\u0e00-\u0e7f]/, `${lang}: stray Thai in ${en}`);
+    }
+
+    for (let i = 0; i < sidebarMenuSamples.length; i++) {
+      assert.equal(menuNodes[i].nodeValue, t(sidebarMenuSamples[i], lang), `${lang}: menu item ${sidebarMenuSamples[i]}`);
+      assert.equal(ctx.__agyLocalization.originalText(menuNodes[i]), sidebarMenuSamples[i]);
+    }
+    for (const [idx, label] of ['Resolve', 'Hide', 'Keep Open'].entries()) {
+      assert.equal(tooltipMenuOnlyNodes[idx].nodeValue, t(label, lang), `${lang}: [role="tooltip"] ${label} must translate`);
+    }
+    for (let i = 0; i < recentMenuOnly.length; i++) {
+      assert.equal(proseMenuOnlyNodes[i].nodeValue, recentMenuOnly[i], `${lang}: prose menuOnly ${recentMenuOnly[i]} must stay untouched`);
+    }
+    assert.deepEqual(codeMenuNodes.map(n => n.nodeValue), ['Pin Entire Project', 'Hide', 'Uncommitted', 'Branch', 'Resolve', 'Bundles', 'Changes', 'For Turn', 'Unread', 'Canceling', 'Stalled', 'last seen 5m ago']);
+    assert.deepEqual(responseBodyProtectedNodes.map(n => n.nodeValue), ['last seen 5m ago', 'last seen 2h ago', 'last seen 3d ago', 'Bundles', 'Changes', 'For Turn', 'Unread', 'Canceling', 'Stalled']);
+    for (let i = 0; i < recentControlOnly.length; i++) {
+      assert.equal(controlControlNodes[i].nodeValue, t(recentControlOnly[i], lang), `${lang}: control ${recentControlOnly[i]}`);
+      assert.equal(proseControlNodes[i].nodeValue, recentControlOnly[i], `${lang}: prose controlOnly ${recentControlOnly[i]} must stay untouched`);
+    }
+    assert.equal(standaloneListboxNode.nodeValue, t('Standalone', lang), `${lang}: listbox Standalone`);
+
+    for (const [idx, sample] of dynSamples.entries()) {
+      const rendered = dynNodes[idx].nodeValue;
+      assert.equal(rendered, t(sample, lang), `${lang}: dynamic ${sample}`);
+      assert.doesNotMatch(rendered, /\$\d/, `${lang}: unresolved placeholder in ${rendered}`);
+      assert.doesNotMatch(rendered, forbiddenDot, `${lang}: forbidden dot in ${rendered}`);
+      if (lang !== 'en' && !(sample === 'Version 2.37.0' && (lang === 'fr' || lang === 'de'))) {
+        assert.notEqual(rendered, sample, `${lang}: dynamic untranslated ${sample}`);
+      }
+    }
+
+    for (const [idx, label] of [
+      'Continue as a New Conversation',
+      'Cannot continue as a new conversation during Battle Mode — end the battle first',
+      "Cannot continue a subagent's side question as a new conversation",
+      'Cannot continue as a new conversation while side question is running',
+      'All caught up', 'Unread', 'Ready to review', 'Canceling', 'Stalled', 'For Turn', 'Changes', 'Bundles',
+      'Local Checkout', 'New Worktree', 'Restore Conversation', 'Match Case (Aa)'
+    ].entries()) {
+      assert.equal(visibleV237Nodes[idx].nodeValue, t(label, lang), `${lang}: visible v2.37 ${label}`);
+    }
+
+    assert.equal(tooltipEl.getAttribute('title'), t('Locked while grouped by Status', lang));
+    assert.equal(tooltipEl.getAttribute('placeholder'), t('Search settings', lang));
+    assert.equal(newTabInputEl.getAttribute('placeholder'), t('Search tabs, files and more', lang));
+    assert.equal(draftEl.getAttribute('title'), t('Unsent draft', lang));
+    assert.equal(menuTitleEl.getAttribute('title'), t('Hide', lang));
+    assert.equal(plainTitleEl.getAttribute('title'), 'Hide');
+    assert.equal(tAttr(plainTitleEl, 'Hide', lang), 'Hide');
+    assert.equal(tAttr(menuTitleEl, 'Hide', lang), t('Hide', lang));
+
+    for (const invalid of ['last seen ago', 'last seen 5x ago', 'last seen -5m ago', 'last seen 5m ago today']) {
+      assert.equal(t(invalid, lang), invalid, `${lang}: malformed ${invalid} must stay unchanged`);
+    }
+  }
+
+  ctx.__agyLocalization.dispose();
+  assert.equal(menuNodes[0].nodeValue, 'Pin Entire Project');
+  assert.equal(tooltipMenuOnlyNodes[0].nodeValue, 'Resolve');
+  assert.equal(dynNodes[13].nodeValue, 'last seen 5m ago');
+  assert.equal(visibleV237Nodes[11].nodeValue, 'Bundles');
+  assert.equal(tooltipEl.getAttribute('title'), 'Locked while grouped by Status');
+  assert.equal(newTabInputEl.getAttribute('placeholder'), 'Search tabs, files and more');
+  assert.equal(draftEl.getAttribute('title'), 'Unsent draft');
+});
+
+test('sidebar and history conversation titles stay protected while row subtitles and draft tooltips localize across all 13 languages', () => {
+  const source = readFileSync('lib/native-i18n.js', 'utf8');
+  const matchSimple = (el, token) => {
+    let rest = token.trim();
+    if (!rest) return false;
+    while (rest.includes(':not(')) {
+      const start = rest.indexOf(':not(');
+      const end = rest.indexOf(')', start);
+      if (end === -1) return false;
+      const inner = rest.slice(start + 5, end);
+      if (matchSimple(el, inner)) return false;
+      rest = rest.slice(0, start) + rest.slice(end + 1);
+    }
+    const tagMatch = rest.match(/^([a-z][a-z0-9-]*)/i);
+    if (tagMatch) {
+      if (el.tagName.toLowerCase() !== tagMatch[1].toLowerCase()) return false;
+      rest = rest.slice(tagMatch[0].length);
+    }
+    for (const m of rest.matchAll(/#([a-zA-Z0-9_-]+)/g)) {
+      if (el.getAttribute('id') !== m[1]) return false;
+    }
+    rest = rest.replace(/#[a-zA-Z0-9_-]+/g, '');
+    for (const m of rest.matchAll(/\[([^\]=*]+)(?:(\*?=)"([^"]*)")?\]/g)) {
+      const [, attr, op, val] = m;
+      const actual = el.getAttribute(attr);
+      if (!op) {
+        if (!el.hasAttribute(attr)) return false;
+      } else if (op === '=') {
+        if (actual !== val) return false;
+      } else if (op === '*=') {
+        if (actual == null || !actual.includes(val)) return false;
+      }
+    }
+    rest = rest.replace(/\[[^\]]+\]/g, '');
+    for (const m of rest.matchAll(/\.([a-zA-Z0-9_-]+)/g)) {
+      if (!el.classes.has(m[1])) return false;
+    }
+    rest = rest.replace(/\.[a-zA-Z0-9_-]+/g, '').trim();
+    return rest === '';
+  };
+  const matchPart = (el, part) => {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    if (!tokens.length || !matchSimple(el, tokens[tokens.length - 1])) return false;
+    let cur = el.parentElement;
+    for (let i = tokens.length - 2; i >= 0; i--) {
+      while (cur && !matchSimple(cur, tokens[i])) cur = cur.parentElement;
+      if (!cur) return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  };
+  const makeEl = (tagName, { classes = [], attrs = {}, parent = null } = {}) => {
+    const attrMap = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1,
+      tagName: tagName.toUpperCase(),
+      classes: new Set(classes),
+      parentElement: parent,
+      isConnected: true,
+      getAttribute: key => attrMap.has(key) ? attrMap.get(key) : null,
+      setAttribute: (key, value) => attrMap.set(key, String(value)),
+      hasAttribute: key => attrMap.has(key),
+      removeAttribute: key => attrMap.delete(key),
+      closest(selector) {
+        const parts = String(selector || '').split(',').map(s => s.trim()).filter(Boolean);
+        let cur = el;
+        while (cur) {
+          for (const part of parts) {
+            if (matchPart(cur, part)) return cur;
+          }
+          cur = cur.parentElement;
+        }
+        return null;
+      }
+    };
+    return el;
+  };
+  const makeText = (value, parent) => ({ nodeType: 3, nodeValue: value, parentElement: parent, isConnected: true });
+
+  const protectedTitles = ['Changes', 'For Turn', 'Unread', 'Canceling', 'Stalled', 'Bundles', 'last seen 5m ago'];
+  const textNodes = [];
+  const attrEls = [];
+
+  const sidebarRow = makeEl('div', { attrs: { 'data-testid': 'conversation-row-sidebar', 'data-cascade-id': 'cid-1' } });
+  const sidebarTitleWrap = makeEl('div', { classes: ['flex', 'items-center'], parent: sidebarRow });
+  const sidebarTitleNodes = protectedTitles.map(label => {
+    const span = makeEl('span', { classes: ['truncate', 'inline-block', 'text-left', 'w-full'], parent: sidebarTitleWrap });
+    const tn = makeText(label, span);
+    textNodes.push(tn);
+    return tn;
+  });
+  const subtitleWrap = makeEl('span', { classes: ['flex', 'items-center', 'text-muted-foreground'], parent: sidebarRow });
+  const subtitleSpan = makeEl('span', { classes: ['min-w-0', 'truncate'], parent: subtitleWrap });
+  const subtitleNode = makeText('Outside of Project', subtitleSpan);
+  textNodes.push(subtitleNode);
+  const draftEl = makeEl('span', {
+    classes: ['flex', 'shrink-0', 'items-center'],
+    attrs: { role: 'img', 'data-testid': 'conversation-row-draft', title: 'Unsent draft' },
+    parent: sidebarRow
+  });
+  attrEls.push(draftEl);
+
+  const historyRow = makeEl('div', { attrs: { 'data-testid': 'conversation-row-history', 'data-cascade-id': 'cid-2' } });
+  const historyTitleSpan = makeEl('span', { classes: ['truncate', 'inline-block', 'text-left', 'w-full'], parent: historyRow });
+  const historyTitleNode = makeText('Bundles', historyTitleSpan);
+  textNodes.push(historyTitleNode);
+
+  const standaloneCombobox = makeEl('div', { attrs: { role: 'combobox', 'aria-haspopup': 'listbox' } });
+  const standaloneComboSpan = makeEl('span', { classes: ['truncate'], parent: standaloneCombobox });
+  const standaloneComboNode = makeText('Standalone', standaloneComboSpan);
+  textNodes.push(standaloneComboNode);
+
+  const nonRowInlineSpan = makeEl('span', { classes: ['truncate', 'inline-block'] });
+  const nonRowChangesNode = makeText('Changes', nonRowInlineSpan);
+  textNodes.push(nonRowChangesNode);
+
+  let observerCb = null;
+  const doc = {
+    nodeType: 9,
+    createTreeWalker(root) {
+      const list = root === doc ? textNodes : (root._textNodes || []);
+      let i = 0;
+      return { nextNode: () => list[i++] || null };
+    },
+    querySelectorAll: () => attrEls
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    NodeFilter: { SHOW_TEXT: 4 },
+    MutationObserver: class {
+      constructor(cb) { observerCb = cb; }
+      observe() {}
+      disconnect() {}
+    },
+    __agyToZhTw: toZhTw,
+    __agyInitialSettings: { language: 'zh-CN' }
+  });
+  vm.runInContext(source, ctx);
+  const { t } = ctx.__agyI18n;
+
+  for (const lang of SUPPORTED_LANGUAGES) {
+    ctx.__agyLocalePack = getLocalePack(lang);
+    ctx.__agyLocalization.apply(lang, false, true);
+    assert.deepEqual(sidebarTitleNodes.map(n => n.nodeValue), protectedTitles, `${lang}: sidebar titles must stay untouched`);
+    assert.equal(historyTitleNode.nodeValue, 'Bundles', `${lang}: history title must stay untouched`);
+    assert.equal(subtitleNode.nodeValue, t('Outside of Project', lang), `${lang}: sidebar subtitle must localize`);
+    assert.equal(draftEl.getAttribute('title'), t('Unsent draft', lang), `${lang}: sidebar draft tooltip must localize`);
+    assert.equal(standaloneComboNode.nodeValue, t('Standalone', lang), `${lang}: combobox Standalone must localize`);
+    assert.equal(nonRowChangesNode.nodeValue, t('Changes', lang), `${lang}: non-row inline-block Changes must localize`);
+  }
+
+  // MutationObserver: renaming or reinserting a sidebar title stays untouched while reinserted subtitle translates
+  ctx.__agyLocalePack = null;
+  ctx.__agyLocalization.apply('zh-CN', false, true);
+  sidebarTitleNodes[0].nodeValue = 'Unread';
+  observerCb([{ type: 'characterData', target: sidebarTitleNodes[0] }]);
+  assert.equal(sidebarTitleNodes[0].nodeValue, 'Unread');
+  const dynamicTitleSpan = makeEl('span', { classes: ['truncate', 'inline-block'], parent: sidebarTitleWrap });
+  const dynamicTitleNode = makeText('Stalled', dynamicTitleSpan);
+  dynamicTitleSpan._textNodes = [dynamicTitleNode];
+  const dynamicSubSpan = makeEl('span', { classes: ['min-w-0', 'truncate'], parent: subtitleWrap });
+  const dynamicSubNode = makeText('Outside of Project', dynamicSubSpan);
+  dynamicSubSpan._textNodes = [dynamicSubNode];
+  observerCb([{ type: 'childList', addedNodes: [dynamicTitleSpan, dynamicSubSpan] }]);
+  assert.equal(dynamicTitleNode.nodeValue, 'Stalled');
+  assert.equal(dynamicSubNode.nodeValue, '未关联项目');
+
+  ctx.__agyLocalization.dispose();
+  assert.equal(subtitleNode.nodeValue, 'Outside of Project');
+  assert.equal(draftEl.getAttribute('title'), 'Unsent draft');
+  assert.equal(standaloneComboNode.nodeValue, 'Standalone');
+  assert.equal(nonRowChangesNode.nodeValue, 'Changes');
+  assert.equal(dynamicSubNode.nodeValue, 'Outside of Project');
+});
