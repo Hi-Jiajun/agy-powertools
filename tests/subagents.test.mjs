@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import vm from 'node:vm';
 import { aggregateSubagentTotals, estimateRequestsCost, shortSubagentModel, summarizeSubagentSession } from '../lib/subagents.mjs';
 import { parseSessionData } from '../sidecars/inspector/main.mjs';
+import { startNativeIntegration, nativeBundleHash } from '../lib/native-host.mjs';
 
 test('shortSubagentModel, summarizeSubagentSession, and aggregateSubagentTotals compute accurate subagent metrics', () => {
   assert.equal(shortSubagentModel('Gemini 4 Hydrogen (High)'), 'Hydrogen');
@@ -577,4 +578,264 @@ test('Overview subagent rows stay single-line with expand proxy, live count obse
   assert.equal(detailD.getAttribute('data-pt-tip'), null);
   assert.equal(rowA.children.some(c => c.dataset.agyPowertoolsRoot), false);
   assert.equal(nativeExpandA.parentElement, detailA);
+});
+
+test('syncSubagents converges cleanly beyond 400 subagents without self-eviction loop and prunes inactive conversations on switch', async () => {
+  const uiCode = readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8');
+  const totalLarge = 481;
+  const largeList = Array.from({ length: totalLarge }, (_, i) => ({
+    id: `sub-big-${String(i).padStart(4, '0')}`,
+    parentId: 'conv-huge',
+    depth: 1,
+    typeName: 'swarm',
+    role: `Worker ${i}`,
+    title: `Worker ${i}`,
+    status: 'done',
+    stepCount: 5 + (i % 10),
+    createdAtMs: 1_700_000_000_000 + i * 1000,
+    lastModifiedAtMs: 1_700_000_000_000 + i * 1000
+  }));
+  const smallList = Array.from({ length: 12 }, (_, i) => ({
+    id: `sub-small-${String(i).padStart(2, '0')}`,
+    parentId: 'conv-small',
+    depth: 1,
+    typeName: 'research',
+    role: `Helper ${i}`,
+    title: `Helper ${i}`,
+    status: 'done',
+    stepCount: 3,
+    createdAtMs: 1_700_100_000_000 + i * 1000,
+    lastModifiedAtMs: 1_700_100_000_000 + i * 1000
+  }));
+
+  let activePath = '/c/conv-huge';
+  const fetchedCounts = new Map();
+  const fetchedBatches = [];
+  const backfillTimers = [];
+  const intervals = [];
+  const ctx = vm.createContext({
+    console,
+    setTimeout: (fn, ms) => {
+      if (ms === 120) backfillTimers.push(fn);
+      return backfillTimers.length + 1;
+    },
+    clearTimeout: () => {},
+    setInterval: fn => { intervals.push(fn); return intervals.length; },
+    clearInterval: () => {},
+    AbortController,
+    location: { get pathname() { return activePath; } },
+    React: {
+      createElement: () => null,
+      Fragment: 'fragment',
+      useSyncExternalStore: (_, g) => g(),
+      Component: class {}
+    },
+    ReactDOM: { createRoot: () => ({ render() {}, unmount() {} }) },
+    HC: () => null, IC: () => null, JC: () => null, Uy: () => null,
+    MutationObserver: class { observe() {} disconnect() {} },
+    window: { addEventListener() {}, removeEventListener() {} },
+    document: {
+      head: { append() {} },
+      body: { append() {} },
+      documentElement: { setAttribute() {}, removeAttribute() {}, toggleAttribute() {}, style: { setProperty() {}, removeProperty() {} } },
+      title: '',
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: () => ({ dataset: {}, style: { setProperty() {}, removeProperty() {} }, className: '', isConnected: true, remove() {}, append() {}, insertBefore() {}, querySelector: () => null, querySelectorAll: () => [] }),
+      addEventListener() {}
+    },
+    __agyInitialSettings: { enabled: true, subagentTelemetry: true },
+    __agyNativeAdapter: {
+      subagents: cid => (cid === 'conv-huge' ? largeList : cid === 'conv-small' ? smallList : []),
+      composerCascadeId: () => '',
+      wrap: el => el,
+      executionState: () => null,
+      capabilities: () => ({}),
+      setEnabled() {}, setStageUpdates() {}, setEfficientIO() {}, setContextLimit() {}, setSidebarProjectLimit() {},
+      dispose() {}
+    },
+    __agyPowertoolsHost: raw => {
+      const msg = JSON.parse(raw);
+      if (msg.method === 'settings.get') {
+        ctx.__agyPowertoolsReceive(msg.id, { enabled: true, subagentTelemetry: true });
+      } else if (msg.method === 'subagents.stats') {
+        fetchedBatches.push(msg.conversationIds);
+        const items = {};
+        for (const id of msg.conversationIds) {
+          fetchedCounts.set(id, (fetchedCounts.get(id) || 0) + 1);
+          items[id] = { conversationId: id, modelName: 'Gemini 4 Hydrogen', shortModel: 'Hydrogen', contextWindow: { usedPercent: 10, usedTokens: 10000 }, telemetry: { stepCount: 5, requestCount: 1, totalTokens: 10000 } };
+        }
+        ctx.__agyPowertoolsReceive(msg.id, { items });
+      } else {
+        ctx.__agyPowertoolsReceive(msg.id, {});
+      }
+    }
+  });
+
+  vm.runInContext(uiCode, ctx);
+  await new Promise(r => setImmediate(r));
+  let pumps = 0;
+  while (backfillTimers.length > 0 && pumps < 30) {
+    pumps++;
+    const fn = backfillTimers.shift();
+    fn();
+    await new Promise(r => setImmediate(r));
+  }
+  assert.equal(backfillTimers.length, 0, 'backfill must converge without scheduling an infinite 120ms timer loop');
+  assert.equal(fetchedBatches.length, Math.ceil(totalLarge / 64), '481 subagents must converge in exactly ceil(481/64)=8 batches');
+  assert.equal(fetchedCounts.size, totalLarge, 'every subagent must be fetched');
+  const dupes = [...fetchedCounts.entries()].filter(([, c]) => c > 1);
+  assert.deepEqual(dupes, [], 'completed subagents must never be evicted and refetched in a loop');
+  assert.equal(ctx.__agyPowertools.subagents.filter(s => s.stats).length, totalLarge);
+
+  // Switch to a smaller conversation: stale entries from conv-huge must be trimmed cleanly without refetching conv-small
+  activePath = '/c/conv-small';
+  for (const fn of intervals) fn();
+  await new Promise(r => setImmediate(r));
+  while (backfillTimers.length > 0 && pumps < 40) {
+    pumps++;
+    backfillTimers.shift()();
+    await new Promise(r => setImmediate(r));
+  }
+  assert.equal(ctx.__agyPowertools.subagents.length, 12);
+  assert.equal(ctx.__agyPowertools.subagents.filter(s => s.stats).length, 12);
+  // Switching back to conv-huge after pruning verifies conv-huge old IDs were actually evicted (bounded memory)
+  const beforeSwitchBack = fetchedBatches.length;
+  activePath = '/c/conv-huge';
+  for (const fn of intervals) fn();
+  await new Promise(r => setImmediate(r));
+  assert.ok(fetchedBatches.length > beforeSwitchBack, 'inactive conv-huge entries should have been pruned once switched to conv-small');
+  ctx.__agyPowertools.dispose();
+});
+
+test('native-host subagentStatsCache retains >128 subagent summaries without thrashing on repeat lookups', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-subagents-cache-'));
+  const appDataDir = join(dir, 'appdata');
+  const portFile = join(dir, 'port');
+  writeFileSync(portFile, '12345\n');
+
+  const ids = Array.from({ length: 160 }, (_, i) => `sub-cache-${String(i).padStart(3, '0')}`);
+  for (const id of ids) {
+    const logsDir = join(appDataDir, 'brain', id, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(join(logsDir, 'transcript.jsonl'), JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'hi' }) + '\n');
+  }
+
+  const originalFetch = globalThis.fetch;
+  const originalAppDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  process.env.ANTIGRAVITY_APP_DATA_DIR = appDataDir;
+  globalThis.fetch = async () => ({
+    json: async () => [{
+      id: 'local-1',
+      type: 'page',
+      title: 'Local - Antigravity',
+      url: 'https://127.0.0.1:5001/c/c-main',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:12345/devtools/page/local'
+    }]
+  });
+
+  const parseCalls = new Map();
+  let localClient;
+  let stop;
+  try {
+    stop = startNativeIntegration({
+      portFile,
+      dataDir: join(dir, 'plugin-data'),
+      home: dir,
+      onStatus: () => {},
+      parseSessionData: id => {
+        parseCalls.set(id, (parseCalls.get(id) || 0) + 1);
+        return {
+          conversationId: id,
+          modelName: 'Gemini 4 Hydrogen',
+          contextWindow: { usedTokens: 1000, maxTokens: 100000, models: [] },
+          telemetry: { stepCount: 2, requestCount: 1, totalTokens: 1000, inputTokens: 400, cacheReadTokens: 500, outputTokens: 100 },
+          turns: [],
+          requests: [],
+          errors: [],
+          progress: { status: 'complete', tasks: [] }
+        };
+      },
+      discover: async () => ['sampleNativeName'],
+      connect: async () => {
+        const listeners = new Set();
+        const replies = [];
+        localClient = {
+          listeners,
+          replies,
+          onEvent(fn) { listeners.add(fn); },
+          emit(event) { return Promise.all([...listeners].map(fn => fn(event))); },
+          socket: { addEventListener() {}, close() {} },
+          async send(method, params = {}) {
+            if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main-frame' } } };
+            if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'script-1' };
+            if (method === 'Runtime.evaluate') {
+              const expr = String(params.expression || '');
+              if (expr.includes('compatibilityError')) {
+                return {
+                  result: {
+                    value: {
+                      version: JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version,
+                      bundleHash: nativeBundleHash(),
+                      healthy: true,
+                      mounted: 1,
+                      conversationId: 'c-main',
+                      compatibilityError: '',
+                      clientVersion: '2.38.0'
+                    }
+                  }
+                };
+              }
+              if (expr.includes('navigator.userAgent')) {
+                return { result: { value: { ua: 'Mozilla/5.0 Antigravity/2.38.0', isHub: true, sshKind: '', sshHost: '', title: 'Local - Antigravity' } } };
+              }
+              if (expr.includes('globalThis.__agyPowertoolsReceive')) {
+                const match = expr.match(/globalThis\.__agyPowertoolsReceive\?\.\((\d+),([\s\S]+)\)$/);
+                if (match) replies.push({ id: Number(match[1]), payload: JSON.parse(match[2]) });
+                return { result: { value: true } };
+              }
+              return { result: { value: false } };
+            }
+            return {};
+          }
+        };
+        return localClient;
+      }
+    });
+
+    await stop.ready;
+    await localClient.emit({
+      method: 'Runtime.executionContextCreated',
+      params: { context: { id: 10, origin: 'https://127.0.0.1:5001', auxData: { isDefault: true, frameId: 'main-frame' } } }
+    });
+    const rpc = async (id, body) => {
+      await localClient.emit({
+        method: 'Runtime.bindingCalled',
+        params: { name: '__agyPowertoolsHost', executionContextId: 10, payload: JSON.stringify({ id, ...body }) }
+      });
+      return localClient.replies.find(r => r.id === id)?.payload;
+    };
+
+    // Fetch 160 unique subagents in 3 batches (exceeds legacy 128-entry cap)
+    const r1 = await rpc(1, { method: 'subagents.stats', conversationIds: ids.slice(0, 64) });
+    const r2 = await rpc(2, { method: 'subagents.stats', conversationIds: ids.slice(64, 128) });
+    const r3 = await rpc(3, { method: 'subagents.stats', conversationIds: ids.slice(128, 160) });
+    assert.equal(Object.keys(r1.items).length, 64);
+    assert.equal(Object.keys(r2.items).length, 64);
+    assert.equal(Object.keys(r3.items).length, 32);
+    assert.equal(parseCalls.size, 160);
+
+    // Re-query the first 64 subagents: must hit subagentStatsCache with 0 extra parseSessionData calls
+    const beforeTotal = [...parseCalls.values()].reduce((s, n) => s + n, 0);
+    const r4 = await rpc(4, { method: 'subagents.stats', conversationIds: ids.slice(0, 64) });
+    assert.equal(Object.keys(r4.items).length, 64);
+    const afterTotal = [...parseCalls.values()].reduce((s, n) => s + n, 0);
+    assert.equal(afterTotal, beforeTotal, 're-querying earlier subagents beyond 128 must hit subagentStatsCache');
+  } finally {
+    await stop?.();
+    globalThis.fetch = originalFetch;
+    if (originalAppDataDir === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = originalAppDataDir;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
