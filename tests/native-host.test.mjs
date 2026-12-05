@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
-import { pricedSession, startNativeIntegration } from '../lib/native-host.mjs';
+import { CDP_REPLY_CHUNK_CHARS, pricedSession, sendHostReply, startNativeIntegration } from '../lib/native-host.mjs';
 
 import { DEFAULT_SETTINGS } from '../lib/settings.mjs';
 
@@ -795,4 +795,163 @@ test('previous account RPC permits only explicit recovery from a signed-out auth
   }
   assert.equal((await first).ok, true);
   assert.deepEqual(restored, [account.id]);
+});
+
+test('sendHostReply keeps small replies inline, splits large replies on surrogate boundaries, and handles abort/errors', async () => {
+  assert.equal(CDP_REPLY_CHUNK_CHARS, 4 * 1024 * 1024);
+
+  const inlineCalls = [];
+  const inlineRes = await sendHostReply(
+    { send: async (method, params) => { inlineCalls.push({ method, params }); return { result: { value: false } }; } },
+    7, 42, { ok: true, label: 'small' }, { chunkChars: 128 }
+  );
+  assert.deepEqual(inlineRes, { chunked: false, chunks: 1, aborted: false });
+  assert.equal(inlineCalls.length, 1);
+  assert.equal(inlineCalls[0].method, 'Runtime.evaluate');
+  assert.equal(inlineCalls[0].params.contextId, 7);
+  assert.equal(inlineCalls[0].params.expression, 'globalThis.__agyPowertoolsReceive?.(42,{"ok":true,"label":"small"})');
+
+  const payload = { ok: true, text: '前缀中文🚀后缀内容', items: ['a', 'b', 'c'] };
+  const serialized = JSON.stringify(payload);
+  const emojiOffset = serialized.indexOf('\uD83D\uDE80');
+  assert.ok(emojiOffset > 0);
+  const splitInsideSurrogate = emojiOffset + 1;
+  const receivedChunks = [];
+  const chunkRes = await sendHostReply(
+    {
+      send: async (method, params) => {
+        assert.equal(method, 'Runtime.evaluate');
+        assert.equal(params.returnByValue, true);
+        runInNewContext(params.expression, {
+          __agyPowertoolsReceiveChunk: (id, index, total, chunk) => {
+            receivedChunks.push({ id, index, total, chunk });
+          }
+        });
+        return { result: { value: false } };
+      }
+    },
+    9, 100, payload, { chunkChars: splitInsideSurrogate }
+  );
+  assert.equal(chunkRes.chunked, true);
+  assert.equal(chunkRes.aborted, false);
+  assert.equal(chunkRes.chunks, receivedChunks.length);
+  assert.ok(receivedChunks.length >= 2);
+  for (const part of receivedChunks) {
+    assert.equal(part.id, 100);
+    assert.equal(part.total, receivedChunks.length);
+    const tail = part.chunk.charCodeAt(part.chunk.length - 1);
+    const head = part.chunk.charCodeAt(0);
+    assert.equal(tail >= 0xD800 && tail <= 0xDBFF, false);
+    assert.equal(head >= 0xDC00 && head <= 0xDFFF, false);
+  }
+  assert.deepEqual(JSON.parse(receivedChunks.map(part => part.chunk).join('')), payload);
+
+  const abortCalls = [];
+  const abortRes = await sendHostReply(
+    {
+      send: async (_method, params) => {
+        abortCalls.push(params.expression);
+        return { result: { value: abortCalls.length === 2 ? 'abort' : 'ok' } };
+      }
+    },
+    3, 101, { data: 'x'.repeat(80) }, { chunkChars: 16 }
+  );
+  assert.deepEqual(abortRes, { chunked: true, chunks: 2, aborted: true });
+  assert.equal(abortCalls.length, 2);
+
+  const failCalls = [];
+  await assert.rejects(
+    () => sendHostReply(
+      {
+        send: async (_method, params) => {
+          failCalls.push(params.expression);
+          if (failCalls.length === 2) throw new Error('cdp write failed');
+          return { result: { value: 'ok' } };
+        }
+      },
+      3, 102, { data: 'y'.repeat(80) }, { chunkChars: 16 }
+    ),
+    /cdp write failed/
+  );
+  assert.equal(failCalls.length, 3);
+  assert.equal(failCalls[2], 'globalThis.__agyPowertoolsReceiveChunk?.(102,-1,0,"")');
+
+  const circular = {};
+  circular.self = circular;
+  let fallbackReply;
+  await sendHostReply(
+    {
+      send: async (_method, params) => {
+        runInNewContext(params.expression, {
+          __agyPowertoolsReceive: (_id, value) => { fallbackReply = value; }
+        });
+        return { result: { value: true } };
+      }
+    },
+    3, 103, circular, { chunkChars: 256 }
+  );
+  assert.equal(typeof fallbackReply?.error, 'string');
+  assert.ok(fallbackReply.error.length > 0);
+});
+
+test('dashboard RPC skips retransmitting row arrays when knownDataVersion matches and reloads on force or change', async t => {
+  const app = mkdtempSync(join(tmpdir(), 'agy-dash-version-'));
+  t.after(() => rmSync(app, { recursive: true, force: true }));
+  const env = { ANTIGRAVITY_USER_DATA_DIR: app, ANTIGRAVITY_APP_DATA_DIR: app, HOME: app, USERPROFILE: app };
+  let currentData = {
+    accountEmails: ['raw-leak@example.com'],
+    requests: [{ id: 'req-1', model: 'gemini-2.5-pro', timestampMs: 1_796_000_000_000, status: 'ok', inputTokens: 100, outputTokens: 50 }],
+    errors: [{ id: 'err-1', model: 'gemini-2.5-pro', timestampMs: 1_796_000_000_100, status: 'error', error: 'boom' }],
+    days: [{ day: '2026-12-05', requests: 1 }]
+  };
+  const { rpc } = await startHost(t, {
+    env,
+    settings: { includeCliUsage: false, includeSafetyMonitor: false },
+    evaluateProbe: () => ({ result: { value: { isHub: true, sshKind: 'ssh', sshHost: 'version-box' } } }),
+    options: {
+      remoteTelemetry: {
+        resolveConnection: host => ({ host, configFile: '' }),
+        async dashboard() { return currentData; },
+        async close() {}
+      }
+    }
+  });
+
+  const first = await rpc('dashboard', undefined, { force: false });
+  assert.equal(Number.isInteger(first.dataVersion), true);
+  assert.equal(first.unchanged, undefined);
+  assert.equal(first.requests.length, 1);
+  assert.equal(first.errors.length, 1);
+  assert.equal(first.days.length, 1);
+  assert.ok(Array.isArray(first.accountEmails));
+  assert.equal(first.accountEmails.includes('raw-leak@example.com'), false);
+
+  const second = await rpc('dashboard', undefined, { force: false, knownDataVersion: first.dataVersion });
+  assert.equal(second.unchanged, true);
+  assert.equal(second.dataVersion, first.dataVersion);
+  assert.equal(second.totalRequests, first.totalRequests);
+  assert.equal(second.totalErrors, first.totalErrors);
+  for (const key of ['requests', 'errors', 'accountEmails', 'days']) {
+    assert.equal(Object.hasOwn(second, key), false, `unchanged reply must omit ${key}`);
+  }
+
+  const forced = await rpc('dashboard', undefined, { force: true, knownDataVersion: first.dataVersion });
+  assert.equal(forced.unchanged, undefined);
+  assert.notEqual(forced.dataVersion, first.dataVersion);
+  assert.equal(forced.requests.length, 1);
+  assert.equal(forced.errors.length, 1);
+  assert.equal(forced.days.length, 1);
+
+  currentData = {
+    requests: [
+      ...currentData.requests,
+      { id: 'req-2', model: 'gemini-2.5-pro', timestampMs: 1_796_000_001_000, status: 'ok', inputTokens: 20, outputTokens: 10 }
+    ],
+    errors: [],
+    days: [{ day: '2026-12-05', requests: 2 }]
+  };
+  const updated = await rpc('dashboard', undefined, { force: false, knownDataVersion: forced.dataVersion });
+  assert.notEqual(updated.dataVersion, forced.dataVersion);
+  assert.equal(updated.unchanged, undefined);
+  assert.equal(updated.requests.length, 2);
 });

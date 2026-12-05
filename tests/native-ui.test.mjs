@@ -6,6 +6,7 @@ import { resolveCurrentAccount } from '../lib/account-helpers.mjs';
 import { getLocalePack } from '../lib/locales/index.mjs';
 import { toZhTw } from '../lib/zh-tw.mjs';
 import { findComposerPasteTarget } from '../lib/native-composer-drop.mjs';
+import { sendHostReply } from '../lib/native-host.mjs';
 
 const source = readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8');
 
@@ -16572,4 +16573,130 @@ test('auth route discovers a saved previous account without initiating a switch'
   await panelsEnv.change({ language: 'en' });
   assert.equal(mounted, null);
   p.context.__agyPowertools.dispose();
+});
+
+test('chunked RPC replies reassemble end-to-end, dashboard uses 30s timeout and knownDataVersion reuse, and abort/timeout/dispose clean up', async () => {
+  const p = page(true);
+  const timers = new Map();
+  let nextTimerId = 1;
+  const dashboardTimeouts = [];
+  p.context.setTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  p.context.clearTimeout = id => { timers.delete(id); };
+  let env;
+  p.context.__agyInitialSettings = { enabled: true };
+  p.context.__agyNativeAdapter.installPage = () => true;
+  p.context.__agyNativeAdapter.capabilities = () => ({ email: 'alice@example.com' });
+  p.context.__agyPanels = value => { env = value; return { Page: () => null, dispose() {} }; };
+
+  const dashRequests = [];
+  let handleDashboard = () => {};
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    if (req.method === 'dashboard') {
+      const latestTimer = [...timers.entries()].at(-1);
+      dashboardTimeouts.push(latestTimer);
+      dashRequests.push(req);
+      handleDashboard(req);
+      return;
+    }
+    queueMicrotask(() => p.context.__agyPowertoolsReceive?.(req.id, p.context.__agyInitialSettings));
+  };
+
+  vm.runInContext(source, p.context);
+  await new Promise(resolve => setImmediate(resolve));
+
+  const fullV1 = {
+    dataVersion: 1,
+    fxRate: 7.2,
+    totalRequests: 1,
+    totalErrors: 0,
+    accountEmails: ['alice@example.com'],
+    requests: [{ id: 'r-1', projectName: '中文🚀项目', costUsd: 0.12 }],
+    errors: [{ id: 'e-1', error: 'rate limit' }],
+    days: [{ day: '2026-12-05', requests: 1 }]
+  };
+  const v1Json = JSON.stringify(fullV1);
+  const splitAt = v1Json.indexOf('\uD83D\uDE80') + 1;
+  handleDashboard = req => {
+    queueMicrotask(() => sendHostReply(
+      { send: async (_m, params) => ({ result: { value: vm.runInContext(params.expression, p.context) } }) },
+      1, req.id, fullV1, { chunkChars: splitAt }
+    ));
+  };
+  const r1 = await env.loadDashboard(false, { refreshQuota: false });
+  assert.equal(dashboardTimeouts[0][1].ms, 30000);
+  assert.equal(Object.hasOwn(dashRequests[0], 'knownDataVersion'), false);
+  assert.equal(r1.requests[0].projectName, '中文🚀项目');
+
+  const cachedRequestsRef = p.context.__agyPowertools.dashboard.requests;
+  const cachedErrorsRef = p.context.__agyPowertools.dashboard.errors;
+  const cachedEmailsRef = p.context.__agyPowertools.dashboard.accountEmails;
+  const cachedDaysRef = p.context.__agyPowertools.dashboard.days;
+  handleDashboard = req => {
+    queueMicrotask(() => p.context.__agyPowertoolsReceive(req.id, {
+      unchanged: true,
+      dataVersion: 1,
+      fxRate: 7.35,
+      totalRequests: 1,
+      totalErrors: 0
+    }));
+  };
+  const r2 = await env.loadDashboard(false, { refreshQuota: false });
+  assert.equal(dashRequests[1].knownDataVersion, 1);
+  assert.equal(Object.hasOwn(r2, 'unchanged'), false);
+  assert.equal(r2.fxRate, 7.35);
+  assert.equal(r2.requests, cachedRequestsRef);
+  assert.equal(r2.errors, cachedErrorsRef);
+  assert.equal(r2.accountEmails, cachedEmailsRef);
+  assert.equal(r2.days, cachedDaysRef);
+
+  const fullV99 = {
+    dataVersion: 99,
+    fxRate: 7.4,
+    totalRequests: 1,
+    totalErrors: 0,
+    accountEmails: ['bob@example.com'],
+    requests: [{ id: 'r-99', projectName: 'refetched' }],
+    errors: [],
+    days: [{ day: '2026-12-05', requests: 1 }]
+  };
+  let mismatchCalls = 0;
+  handleDashboard = req => {
+    mismatchCalls += 1;
+    queueMicrotask(() => p.context.__agyPowertoolsReceive(
+      req.id,
+      mismatchCalls === 1 ? { unchanged: true, dataVersion: 99 } : fullV99
+    ));
+  };
+  const r3 = await env.loadDashboard(false, { refreshQuota: false });
+  assert.equal(mismatchCalls, 2);
+  assert.equal(dashRequests[2].knownDataVersion, 1);
+  assert.equal(Object.hasOwn(dashRequests[3], 'knownDataVersion'), false);
+  assert.equal(r3.dataVersion, 99);
+  assert.equal(r3.requests[0].id, 'r-99');
+
+  handleDashboard = () => {};
+  const timedOut = env.loadDashboard(true, { refreshQuota: false });
+  const timeoutReq = dashRequests.at(-1);
+  assert.equal(Object.hasOwn(timeoutReq, 'knownDataVersion'), false);
+  assert.equal(p.context.__agyPowertoolsReceiveChunk(timeoutReq.id, 0, 3, '{"a":'), 'ok');
+  dashboardTimeouts.at(-1)[1].fn();
+  await assert.rejects(() => timedOut, /连接中断/);
+  assert.equal(p.context.__agyPowertoolsReceiveChunk(timeoutReq.id, 1, 3, '1}'), 'abort');
+
+  const tooMany = env.loadDashboard(true, { refreshQuota: false });
+  const tooManyReq = dashRequests.at(-1);
+  assert.equal(p.context.__agyPowertoolsReceiveChunk(tooManyReq.id, 0, 513, '{}'), 'abort');
+  await assert.rejects(() => tooMany, /连接中断/);
+
+  const disposed = env.loadDashboard(true, { refreshQuota: false });
+  const disposedReq = dashRequests.at(-1);
+  assert.equal(p.context.__agyPowertoolsReceiveChunk(disposedReq.id, 0, 2, '{"x":'), 'ok');
+  p.context.__agyPowertools.dispose();
+  await assert.rejects(() => disposed, /已断开/);
+  assert.equal(p.context.__agyPowertoolsReceiveChunk, undefined);
 });
