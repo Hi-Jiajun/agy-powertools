@@ -113,8 +113,22 @@ test('Overview Model statistics renders collapsible variant sub-rows, guards key
   const helperCode = readFileSync(new URL('../lib/account-helpers.mjs', import.meta.url), 'utf8').replace(/^export\s+/gm, '');
   const i18nCode = readFileSync(new URL('../lib/native-i18n.js', import.meta.url), 'utf8');
   const componentStates = new Map();
+  const componentHookOrder = new Map();
   let activeComponent = 'root';
   let hookIdx = 0;
+  let currentHooks = [];
+  const trackHook = kind => {
+    currentHooks.push(kind);
+    return hookIdx++;
+  };
+  const assertHookOrder = (comp, hooks) => {
+    const prev = componentHookOrder.get(comp);
+    if (prev) {
+      assert.deepEqual(hooks, prev, `Rules of Hooks violation in ${comp}: expected ${prev.length} hooks, got ${hooks.length}`);
+    } else {
+      componentHookOrder.set(comp, [...hooks]);
+    }
+  };
   const React = {
     Fragment: Symbol.for('react.fragment'),
     Component: class { constructor(props) { this.props = props; } },
@@ -122,16 +136,16 @@ test('Overview Model statistics renders collapsible variant sub-rows, guards key
     useState: init => {
       if (!componentStates.has(activeComponent)) componentStates.set(activeComponent, []);
       const states = componentStates.get(activeComponent);
-      const i = hookIdx++;
+      const i = trackHook('useState');
       if (!(i in states)) states[i] = typeof init === 'function' ? init() : init;
       return [states[i], v => { states[i] = typeof v === 'function' ? v(states[i]) : v; }];
     },
-    useEffect() {},
-    useLayoutEffect() {},
-    useMemo: fn => fn(),
-    useRef: v => ({ current: v }),
-    useId: () => 'id-l2a',
-    useSyncExternalStore: (_, get) => get()
+    useEffect() { trackHook('useEffect'); },
+    useLayoutEffect() { trackHook('useLayoutEffect'); },
+    useMemo: fn => { trackHook('useMemo'); return fn(); },
+    useRef: v => { trackHook('useRef'); return { current: v }; },
+    useId: () => { trackHook('useId'); return 'id-l2a'; },
+    useSyncExternalStore: (_, get) => { trackHook('useSyncExternalStore'); return get(); }
   };
   const now = Date.now();
   const dashboard = {
@@ -166,8 +180,9 @@ test('Overview Model statistics renders collapsible variant sub-rows, guards key
   vm.runInContext(panelsCode, ctx);
 
   const opts = { enabled: true, language: 'zh-CN', overviewRange: '30d', multiAccount: false, syncSharedQuotaPool: false };
+  let currentDashboard = null;
   const panels = ctx.__agyPanels({
-    version: '2.20.0-beta.16',
+    version: '2.20.0-beta.17',
     t: v => ctx.__agyI18n.t(v, opts.language),
     defaults: opts,
     options: () => opts,
@@ -176,7 +191,7 @@ test('Overview Model statistics renders collapsible variant sub-rows, guards key
     accounts: () => null,
     account: () => null,
     accountFetchedAt: () => null,
-    dashboard: () => dashboard,
+    dashboard: () => currentDashboard,
     proxyStatus: () => null,
     capabilities: () => ({ plan: 'Google AI Ultra', email: 'alice@example.com' }),
     estimates: () => [],
@@ -184,7 +199,7 @@ test('Overview Model statistics renders collapsible variant sub-rows, guards key
     revision: () => 0,
     request: () => Promise.resolve({ status: 'idle' }),
     change: () => Promise.resolve(),
-    loadDashboard: () => Promise.resolve(dashboard),
+    loadDashboard: () => Promise.resolve(currentDashboard),
     loadAccounts: () => Promise.resolve(null),
     loadProxyStatus: () => Promise.resolve(null),
     isRemoteSsh: () => false,
@@ -193,11 +208,15 @@ test('Overview Model statistics renders collapsible variant sub-rows, guards key
   });
 
   const renderChild = node => {
-    const prevComp = activeComponent, prevIdx = hookIdx;
+    const prevComp = activeComponent, prevIdx = hookIdx, prevHooks = currentHooks;
     activeComponent = `${prevComp}>${node.type.name || 'fn'}:${node.props?.key ?? ''}`;
     hookIdx = 0;
-    try { return node.type({ ...node.props, children: node.children }); }
-    finally { activeComponent = prevComp; hookIdx = prevIdx; }
+    currentHooks = [];
+    try {
+      const out = node.type({ ...node.props, children: node.children });
+      assertHookOrder(activeComponent, currentHooks);
+      return out;
+    } finally { activeComponent = prevComp; hookIdx = prevIdx; currentHooks = prevHooks; }
   };
   const find = (node, id) => {
     if (!node || typeof node !== 'object') return null;
@@ -213,10 +232,17 @@ test('Overview Model statistics renders collapsible variant sub-rows, guards key
   const renderPage = () => {
     activeComponent = 'Page';
     hookIdx = 0;
-    return panels.Page();
+    currentHooks = [];
+    const out = panels.Page();
+    assertHookOrder('Page', currentHooks);
+    return out;
   };
 
+  // Cold-start render with dashboard === null (skeleton) followed by loaded dashboard must keep identical hook order (React #310)
   let tree = renderPage();
+  assert.equal(find(tree, 'agy-model-row-gemini-4-neon'), null, 'cold render with null dashboard shows skeleton');
+  currentDashboard = dashboard;
+  tree = renderPage();
   const neonRow = find(tree, 'agy-model-row-gemini-4-neon');
   const neonToggle = find(tree, 'agy-model-variants-toggle-gemini-4-neon');
   assert.ok(neonToggle, 'multi-variant model should show variant toggle');
