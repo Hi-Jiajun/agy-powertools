@@ -916,14 +916,16 @@ test('createConversationTitleAutoRenamer honors betaTranslateTargetLang independ
   }
 });
 
-test('Issue #304: falls back to state.summary when annotations.title is empty, skips pinned conversations, and expands/retries title maxTokens for reasoning models', async () => {
+test('Issue #304: falls back to state.summary when annotations.title is empty, keeps historical pinned untouched while translating new pinned per #420, and expands/retries title maxTokens for reasoning models', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-title-304-'));
   try {
     const t0 = Date.parse('2026-12-02T10:00:00Z');
     const createdIso = '2026-12-02T10:05:00Z';
+    const historicalIso = '2026-12-02T09:55:00Z';
     const convs = new Map([
       ['conv-summary-only', { id: 'conv-summary-only', metadata: { createTime: createdIso }, annotations: { title: '' }, state: { summary: 'Refactor quota pace bar' } }],
-      ['conv-pinned', { id: 'conv-pinned', metadata: { createTime: createdIso }, annotations: { title: 'Pinned English Title', pinned: true } }]
+      ['conv-pinned', { id: 'conv-pinned', metadata: { createTime: createdIso }, annotations: { title: 'Pinned English Title', pinned: true } }],
+      ['conv-pinned-old', { id: 'conv-pinned-old', metadata: { createTime: historicalIso }, annotations: { title: 'Historical Pinned Title', pinned: true } }]
     ]);
     const updates = [];
     const fetcher = async (url, init) => {
@@ -955,10 +957,11 @@ test('Issue #304: falls back to state.summary when annotations.title is empty, s
 
     const res = await renamer.pollOnce();
     assert.equal(res.ok, true);
-    assert.equal(res.renamed, 1);
+    assert.equal(res.renamed, 2);
     assert.equal(convs.get('conv-summary-only').annotations.title, '已译 Refactor quota pace bar');
-    assert.equal(convs.get('conv-pinned').annotations.title, 'Pinned English Title');
-    assert.equal(updates.length, 1);
+    assert.equal(convs.get('conv-pinned').annotations.title, '已译 Pinned English Title');
+    assert.equal(convs.get('conv-pinned-old').annotations.title, 'Historical Pinned Title');
+    assert.equal(updates.length, 2);
 
     // Reasoning model gets 2048 budget directly; non-reasoning model returning empty content retries at 2048
     const aiPayloads = [];
@@ -1059,7 +1062,8 @@ test('custom AI title rules rewrite same-language titles once using the independ
   for (const [id, title] of [['url', 'https://example.com'], ['path', 'src/settings.mjs'], ['folder', 'src/components'], ['acronym', 'HTTP'], ['placeholder', 'New Conversation']]) {
     rows.set(id, { id, metadata: sameMetadata, annotations: { title } });
   }
-  rows.set('pinned', { id: 'pinned', metadata: sameMetadata, conversation: { annotations: { title: '保留这段旧标题', pinned: true } } });
+  const historicalMetadata = { createTime: new Date(Date.parse(sameMetadata.createTime) - 60_000).toISOString() };
+  rows.set('pinned-old', { id: 'pinned-old', metadata: historicalMetadata, conversation: { annotations: { title: '保留这段旧标题', pinned: true } } });
   assert.equal(extractConversationTitle({ annotations: { title: '   ' }, conversation: { annotations: { title: '内层标题' } } }), '内层标题');
   assert.deepEqual(await renamer.pollOnce(), { ok: true, renamed: 1 });
   assert.deepEqual(updates, [['target', '更新限额统计']]);
@@ -1414,6 +1418,116 @@ test('provisional state.summary race with annotations.title and legacy v1 state 
     const savedFinalZh = saved.processed.find(item => item.id === 'legacy-final-zh');
     assert.equal(savedFinalZh?.provisional, undefined);
     renamer.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Issue #420: auto-translates new pinned and mid-flight pinned conversations while protecting historical pinned, concurrent manual renames, processed history, and manual retitle', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-title-420-'));
+  try {
+    const t0 = Date.parse('2026-12-07T08:00:00Z');
+    const createdIso = new Date(t0 + 5_000).toISOString();
+    const historicalIso = new Date(t0 - 60_000).toISOString();
+    const store = new Map([
+      ['pinned-old', { id: 'pinned-old', metadata: { createTime: historicalIso }, annotations: { title: 'Legacy Pinned Title', pinned: true } }],
+      ['pinned-explicit', { id: 'pinned-explicit', metadata: { createTime: createdIso }, annotations: { title: 'Auto Pinned Explicit Title', pinned: true } }],
+      ['pinned-summary', { id: 'pinned-summary', metadata: { createTime: createdIso }, annotations: { title: '', pinned: true }, state: { summary: 'Auto Pinned Summary Only' } }],
+      ['unpinned-new', { id: 'unpinned-new', metadata: { createTime: createdIso }, annotations: { title: 'Regular Unpinned Title', pinned: false } }],
+      ['midflight-pin', { id: 'midflight-pin', metadata: { createTime: createdIso }, annotations: { title: 'Pinned Mid Flight Title', pinned: false } }],
+      ['pinned-provisional', { id: 'pinned-provisional', metadata: { createTime: createdIso }, annotations: { title: '', pinned: true }, state: { summary: '帮我修复自动置顶翻译问题' } }]
+    ]);
+    const translatedInputs = [];
+    const updates = [];
+    const createRenamer = () => createConversationTitleAutoRenamer({
+      dataDir: dir,
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:42000', ANTIGRAVITY_CSRF_TOKEN: 'tok-420' },
+      getSettings: () => ({ enabled: true, language: 'zh-CN', betaSidebarTitleTranslate: true, betaSidebarTitleTranslateSince: t0, betaThinkingEngine: 'free' }),
+      translator: {
+        async translate({ text }) {
+          translatedInputs.push(text);
+          if (text === 'Pinned Mid Flight Title') {
+            store.get('midflight-pin').annotations.pinned = true;
+          }
+          if (text === 'Before Manual Rename') {
+            store.get('pinned-renamed').annotations.title = '我的手动置顶标题';
+          }
+          return { ok: true, text: `译:${text}` };
+        }
+      },
+      fetcher: async (url, init) => {
+        const method = String(url).split('/').pop();
+        const body = JSON.parse(init?.body || '{}');
+        if (method === 'ListConversations') {
+          return { ok: true, status: 200, async json() { return { conversations: structuredClone([...store.values()]) }; } };
+        }
+        if (method === 'GetConversation') {
+          return { ok: true, status: 200, async json() { return { conversation: structuredClone(store.get(body.conversationId)) }; } };
+        }
+        if (method === 'UpdateConversation') {
+          updates.push([body.conversationId, body.annotations.title]);
+          Object.assign(store.get(body.conversationId).annotations, body.annotations);
+          return { ok: true, status: 200, async json() { return { ok: true }; } };
+        }
+        throw new Error(`Unexpected ${method}`);
+      },
+      pollIntervalMs: 0,
+      now: () => t0 + 10_000
+    });
+
+    const renamer = createRenamer();
+    const poll1 = await renamer.pollOnce();
+    assert.deepEqual(poll1, { ok: true, renamed: 4 });
+    assert.deepEqual(updates, [
+      ['pinned-explicit', '译:Auto Pinned Explicit Title'],
+      ['pinned-summary', '译:Auto Pinned Summary Only'],
+      ['unpinned-new', '译:Regular Unpinned Title'],
+      ['midflight-pin', '译:Pinned Mid Flight Title']
+    ]);
+    assert.equal(store.get('pinned-old').annotations.title, 'Legacy Pinned Title');
+    assert.equal(store.get('midflight-pin').annotations.pinned, true);
+    assert.equal(store.get('pinned-provisional').annotations.title, '');
+    assert.equal(translatedInputs.includes('Legacy Pinned Title'), false);
+
+    // Manually rename an already-processed pinned conversation, land explicit English title on the provisional pinned one,
+    // and add a new pinned conversation that gets renamed concurrently during translation.
+    store.get('pinned-explicit').annotations.title = 'Manually Restored English';
+    store.get('pinned-provisional').annotations.title = 'Fix Auto Pin Translation';
+    store.set('pinned-renamed', { id: 'pinned-renamed', metadata: { createTime: createdIso }, annotations: { title: 'Before Manual Rename', pinned: true } });
+
+    const poll2 = await renamer.pollOnce();
+    assert.deepEqual(poll2, { ok: true, renamed: 1 });
+    assert.equal(store.get('pinned-explicit').annotations.title, 'Manually Restored English');
+    assert.equal(store.get('pinned-provisional').annotations.title, '译:Fix Auto Pin Translation');
+    assert.equal(store.get('pinned-renamed').annotations.title, '我的手动置顶标题');
+    assert.equal(updates.length, 5);
+    renamer.stop();
+
+    // Reload against persisted title-translate-state.json: already-processed pinned conversations stay untouched.
+    const translatedCountBeforeReload = translatedInputs.length;
+    const reloaded = createRenamer();
+    assert.deepEqual(await reloaded.pollOnce(), { ok: true, renamed: 0 });
+    assert.equal(translatedInputs.length, translatedCountBeforeReload);
+    assert.equal(updates.length, 5);
+    reloaded.stop();
+
+    // Manual retitleConversation() keeps its pinned protection intact (including nested conversation.annotations).
+    let manualTranslateCalls = 0;
+    const manualFixture = titleRetitleFixture({
+      async translate() {
+        manualTranslateCalls += 1;
+        return { ok: true, text: '不应写入' };
+      }
+    });
+    manualFixture.target.annotations.pinned = true;
+    assert.deepEqual(await manualFixture.renamer.retitleConversation('target'), {
+      ok: true,
+      unchanged: true,
+      code: 'pinned',
+      title: '整理旧标题'
+    });
+    assert.equal(manualTranslateCalls, 0);
+    assert.deepEqual(manualFixture.updates, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
