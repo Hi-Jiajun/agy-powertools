@@ -317,3 +317,265 @@ test('Issue #516: nativeSource injects __agyInitialComposerDrafts from disk stor
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('composer drafts clear on Lexical delete/send without DOM input or onUserSend, and never resurrect across switches', async () => {
+  const uiCode = readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8');
+  const storage = new Map();
+  const rpcCalls = [];
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const timeouts = [];
+  let nextTimerId = 1;
+  let routePath = '/c/conv-a';
+  let mainText = '';
+  const lexicalListeners = new Set();
+
+  const fireLexicalUpdate = next => {
+    mainText = next;
+    for (const fn of [...lexicalListeners]) fn({ editorState: {} });
+  };
+
+  const editor = {
+    nodeType: 1,
+    isConnected: true,
+    get textContent() { return mainText; },
+    set textContent(v) { mainText = String(v); },
+    get innerText() { return mainText; },
+    contains(node) { return node === editor; },
+    closest(sel) {
+      if (/surface-composer-card/.test(sel)) return card;
+      return null;
+    },
+    __lexicalEditor: {
+      isComposing: () => false,
+      registerUpdateListener(fn) {
+        lexicalListeners.add(fn);
+        return () => lexicalListeners.delete(fn);
+      },
+      update(fn) { fn(); },
+      getEditorState() {
+        return {
+          _nodeMap: new Map([['root', {
+            selectEnd() {
+              let buf = mainText;
+              return {
+                insertText(t) { buf += t; mainText = buf; },
+                insertParagraph() { buf += '\n'; mainText = buf; }
+              };
+            }
+          }]])
+        };
+      }
+    }
+  };
+  const sendBtn = {
+    nodeType: 1,
+    disabled: false,
+    closest(sel) {
+      if (/send-button/.test(sel)) return sendBtn;
+      if (/surface-composer-card/.test(sel)) return card;
+      return null;
+    }
+  };
+  const card = {
+    nodeType: 1,
+    closest: () => null,
+    querySelector(sel) { return /lexical-editor|contenteditable/.test(sel) ? editor : null; }
+  };
+
+  function boot({ initialDiskDrafts = {} } = {}) {
+    docListeners.clear();
+    winListeners.clear();
+    timeouts.length = 0;
+    lexicalListeners.clear();
+    const ctx = vm.createContext({
+      console, URL, Set, Map, Promise, Date, Math, JSON, AbortController,
+      MutationObserver: class { observe() {} disconnect() {} },
+      React: { createElement: () => null, Fragment: 'f', useState: v => [v, () => {}], useEffect() {}, useRef: v => ({ current: v }), useMemo: f => f(), useCallback: f => f },
+      ReactDOM: { createRoot: () => ({ render() {}, unmount() {} }) },
+      HC: () => null,
+      location: { origin: 'https://127.0.0.1:59001', get pathname() { return routePath; } },
+      localStorage: {
+        getItem: k => (storage.has(k) ? storage.get(k) : null),
+        setItem: (k, v) => storage.set(k, String(v)),
+        removeItem: k => storage.delete(k)
+      },
+      document: {
+        readyState: 'complete',
+        title: 'Antigravity',
+        head: { append() {}, appendChild() {}, querySelectorAll: () => [] },
+        body: { append() {}, appendChild() {}, querySelectorAll: () => [] },
+        documentElement: { setAttribute() {}, removeAttribute() {}, toggleAttribute() {}, getAttribute: () => null, classList: { add() {}, remove() {}, toggle() {} }, style: { setProperty() {}, removeProperty() {} } },
+        activeElement: editor,
+        createElement: () => ({ style: {}, dataset: {}, setAttribute() {}, removeAttribute() {}, appendChild() {}, remove() {}, classList: { add() {}, remove() {} } }),
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: sel => (sel === '.surface-composer-card' ? [card] : []),
+        addEventListener(type, fn, opts) {
+          const arr = docListeners.get(type) || [];
+          const entry = { fn, capture: Boolean(typeof opts === 'boolean' ? opts : opts?.capture) };
+          arr.push(entry);
+          docListeners.set(type, arr);
+          opts?.signal?.addEventListener?.('abort', () => {
+            const idx = arr.indexOf(entry);
+            if (idx >= 0) arr.splice(idx, 1);
+          });
+        }
+      },
+      window: {
+        top: null, innerWidth: 1280, innerHeight: 800,
+        addEventListener(type, fn, opts) {
+          const arr = winListeners.get(type) || [];
+          const entry = { fn };
+          arr.push(entry);
+          winListeners.set(type, arr);
+          opts?.signal?.addEventListener?.('abort', () => {
+            const idx = arr.indexOf(entry);
+            if (idx >= 0) arr.splice(idx, 1);
+          });
+        },
+        removeEventListener() {}
+      },
+      setTimeout(fn, ms) {
+        const id = nextTimerId++;
+        const rec = { id, fn, ms, cleared: false };
+        timeouts.push(rec);
+        return id;
+      },
+      clearTimeout(id) {
+        const rec = timeouts.find(t => t.id === id);
+        if (rec) rec.cleared = true;
+      },
+      setInterval: () => 1,
+      clearInterval() {},
+      __agyBundleHash: 'test-draft-fix-hash',
+      __agyInitialSettings: { enabled: true },
+      __agyInitialComposerDrafts: initialDiskDrafts,
+      __agyPowertoolsHost(raw) {
+        const req = JSON.parse(raw);
+        rpcCalls.push(req);
+        if (req.method === 'settings.get') {
+          ctx.__agyPowertoolsReceive(JSON.stringify({ id: req.id, result: { enabled: true } }));
+        } else {
+          ctx.__agyPowertoolsReceive(JSON.stringify({ id: req.id, result: { ok: true } }));
+        }
+      },
+      __agyNativeAdapter: {
+        active: true,
+        pendingEdit: null,
+        // Deliberately omit onUserSend firing (simulates pre-hook destructured sendUserCascadeMessage)
+        onUserSend: () => () => {},
+        findComposer: () => ({ editor: editor.__lexicalEditor }),
+        readComposerDraft: () => ({ text: mainText }),
+        replaceComposerText: text => { mainText = text; return true; },
+        composerCascadeId: () => routePath.replace(/^\/c\//, ''),
+        capabilities: () => ({}),
+        dispose() {}
+      }
+    });
+    ctx.globalThis = ctx;
+    ctx.window.top = ctx.window;
+    vm.runInContext(uiCode, ctx);
+    return ctx;
+  }
+
+  // 1. Input listener must be bubble-phase (capture=false) so Lexical updates EditorState first
+  let ctx = boot();
+  assert.ok(lexicalListeners.size >= 1, 'Lexical update listener should attach immediately on boot');
+  const inputEntries = docListeners.get('input') || [];
+  assert.ok(inputEntries.length >= 1 && inputEntries.every(e => e.capture === false));
+
+  // 2. Typing saves via Lexical listener; selection-only updates do not reschedule timers; Ctrl+A + Backspace (NO DOM input event!) clears localStorage & disk immediately
+  fireLexicalUpdate('你分析一下，我把相关图片也下载下来了');
+  const savedLocalT = timeouts.findLast(t => t.ms === 400 && !t.cleared);
+  const savedDiskT = timeouts.findLast(t => t.ms === 1500 && !t.cleared);
+  fireLexicalUpdate('你分析一下，我把相关图片也下载下来了');
+  assert.equal(timeouts.findLast(t => t.ms === 400 && !t.cleared), savedLocalT, 'selection-only Lexical update must not reset debounce timer');
+  savedLocalT.fn();
+  savedDiskT.fn();
+  assert.equal(JSON.parse(storage.get('agy-powertools-pending-drafts'))['conv:conv-a'].text, '你分析一下，我把相关图片也下载下来了');
+
+  rpcCalls.length = 0;
+  fireLexicalUpdate('');
+  assert.equal(storage.has('agy-powertools-pending-drafts'), false);
+  assert.ok(rpcCalls.some(c => c.method === 'drafts.delete' && c.scopeKey === 'conv:conv-a'));
+
+  // 3. Restored draft deleted via Lexical (no DOM input) clears permanently and never resurrects
+  ctx.__agyPowertools.dispose();
+  assert.equal(lexicalListeners.size, 0, 'dispose must detach Lexical listener');
+  storage.clear();
+  mainText = '';
+  rpcCalls.length = 0;
+  ctx = boot({
+    initialDiskDrafts: { 'conv:conv-a': { text: '已恢复草稿', atMs: Date.now() } }
+  });
+  timeouts.find(t => t.ms === 600 && !t.cleared).fn();
+  assert.equal(mainText, '已恢复草稿');
+  fireLexicalUpdate('');
+  assert.equal(storage.has('agy-powertools-pending-drafts'), false);
+  assert.ok(rpcCalls.some(c => c.method === 'drafts.delete' && c.scopeKey === 'conv:conv-a'));
+
+  // 4. Route switch while editor has unsent draft preserves BOTH conversations (Lexical clear after pathname change must be ignored!)
+  storage.clear();
+  storage.set('agy-powertools-pending-drafts', JSON.stringify({
+    'conv:conv-b': { text: '会话 B 真实草稿', atMs: Date.now() }
+  }));
+  fireLexicalUpdate('会话 A 真实草稿');
+  timeouts.findLast(t => t.ms === 400 && !t.cleared).fn();
+  // Simulate router switching pathname to /c/conv-b BEFORE Antigravity clears reused editor
+  routePath = '/c/conv-b';
+  fireLexicalUpdate('');
+  const afterSwitchStore = JSON.parse(storage.get('agy-powertools-pending-drafts'));
+  assert.equal(afterSwitchStore['conv:conv-a'].text, '会话 A 真实草稿');
+  assert.equal(afterSwitchStore['conv:conv-b'].text, '会话 B 真实草稿');
+
+  // 5. Fallback when Lexical registerUpdateListener is unavailable: beforeinput(delete) + submit-intent fallback
+  ctx.__agyPowertools.dispose();
+  storage.clear();
+  routePath = '/c/conv-c';
+  mainText = '发送测试消息';
+  rpcCalls.length = 0;
+  ctx = boot();
+  lexicalListeners.clear();
+  for (const h of docListeners.get('input') || []) h.fn({ target: editor });
+  timeouts.findLast(t => t.ms === 400 && !t.cleared).fn();
+  assert.equal(JSON.parse(storage.get('agy-powertools-pending-drafts'))['conv:conv-c'].text, '发送测试消息');
+  // 5a. Enter that inserts a newline (sendWithModEnter on -> editor stays non-empty) must NOT clear draft
+  for (const h of docListeners.get('keydown') || []) h.fn({ key: 'Enter', shiftKey: false, altKey: false, isComposing: false, target: editor });
+  mainText = '发送测试消息\n第二行';
+  timeouts.findLast(t => t.ms === 120 && !t.cleared).fn();
+  assert.equal(JSON.parse(storage.get('agy-powertools-pending-drafts'))['conv:conv-c'].text, '发送测试消息');
+  // 5b. Clicking Send button empties editor -> submit-intent clears localStorage & disk even without onUserSend
+  for (const h of docListeners.get('click') || []) h.fn({ target: sendBtn });
+  mainText = '';
+  const submitCheck = timeouts.findLast(t => t.ms === 120 && !t.cleared);
+  assert.ok(submitCheck);
+  submitCheck.fn();
+  assert.equal(storage.has('agy-powertools-pending-drafts'), false);
+  assert.ok(rpcCalls.some(c => c.method === 'drafts.delete' && c.scopeKey === 'conv:conv-c'));
+
+  // 5c. beforeinput(deleteContentBackward) prevented by Lexical (no DOM input) clears via 0ms post-commit sync
+  mainText = '待剪切文本';
+  for (const h of docListeners.get('input') || []) h.fn({ target: editor });
+  timeouts.findLast(t => t.ms === 400 && !t.cleared).fn();
+  assert.equal(JSON.parse(storage.get('agy-powertools-pending-drafts'))['conv:conv-c'].text, '待剪切文本');
+  rpcCalls.length = 0;
+  for (const h of docListeners.get('beforeinput') || []) h.fn({ type: 'beforeinput', inputType: 'deleteContentBackward', target: editor });
+  mainText = '';
+  timeouts.findLast(t => t.ms === 0 && !t.cleared).fn();
+  assert.equal(storage.has('agy-powertools-pending-drafts'), false);
+  assert.ok(rpcCalls.some(c => c.method === 'drafts.delete' && c.scopeKey === 'conv:conv-c'));
+
+  // 6. Stale disk draft older than tombstone is pruned from Sidecar disk after settings load
+  const staleAt = Date.now() - 10_000;
+  ctx.__agyPowertools.dispose();
+  rpcCalls.length = 0;
+  ctx = boot({
+    initialDiskDrafts: { 'conv:conv-c': { text: '已经发送过的旧草稿', atMs: staleAt } }
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(storage.has('agy-powertools-pending-drafts'), false);
+  assert.ok(rpcCalls.some(c => c.method === 'drafts.delete' && c.scopeKey === 'conv:conv-c'));
+
+  ctx.__agyPowertools.dispose();
+});
