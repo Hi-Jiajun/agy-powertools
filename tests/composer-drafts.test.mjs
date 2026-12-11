@@ -201,9 +201,9 @@ test('Issue #516: native-ui debounces typing to localStorage and Sidecar, restor
         const req = JSON.parse(raw);
         rpcCalls.push(req);
         if (req.method === 'settings.get') {
-          ctx.__agyPowertoolsReceive(JSON.stringify({ id: req.id, result: { enabled: true } }));
+          ctx.__agyPowertoolsReceive(req.id, { enabled: true });
         } else {
-          ctx.__agyPowertoolsReceive(JSON.stringify({ id: req.id, result: { ok: true } }));
+          ctx.__agyPowertoolsReceive(req.id, { ok: true });
         }
       },
       __agyNativeAdapter: {
@@ -215,7 +215,7 @@ test('Issue #516: native-ui debounces typing to localStorage and Sidecar, restor
           if (el === mainComposer.editor) { mainText = text; return true; }
           return false;
         },
-        composerCascadeId: card => (card === mainComposer.card ? routePath.replace(/^\/c\//, '') : ''),
+        composerCascadeId: card => (card === mainComposer.card ? routePath.match(/^\/c\/([^/]+)/)?.[1] || '' : ''),
         capabilities: () => ({}),
         dispose() {}
       }
@@ -278,7 +278,12 @@ test('Issue #516: native-ui debounces typing to localStorage and Sidecar, restor
 
   // 4. Sending message clears both localStorage and Sidecar disk immediately
   rpcCalls.length = 0;
-  onUserSendCb({ cascadeId: 'conv-a' });
+  for (const h of docListeners.get('keydown') || []) h.fn({ key: 'Enter', target: mainComposer.editor });
+  const sendId = {};
+  onUserSendCb({ phase: 'start', id: sendId, cascadeId: 'conv-a', sourcePath: routePath, items: messageItems(mainText) });
+  mainText = '';
+  timeouts.findLast(t => t.ms === 0 && !t.cleared).fn();
+  onUserSendCb({ phase: 'success', id: sendId, cascadeId: 'conv-a' });
   assert.equal(storage.has('agy-powertools-pending-drafts'), false);
   assert.ok(rpcCalls.some(c => c.method === 'drafts.delete' && c.scopeKey === 'conv:conv-a'));
 
@@ -318,264 +323,450 @@ test('Issue #516: nativeSource injects __agyInitialComposerDrafts from disk stor
   }
 });
 
-test('composer drafts clear on Lexical delete/send without DOM input or onUserSend, and never resurrect across switches', async () => {
+const DRAFT_STORAGE_KEY = 'agy-powertools-pending-drafts';
+const messageItems = text => [{ chunk: { case: 'text', value: text } }];
+
+function createDraftHarness(t, { startRoute = '/c/conv-a', hasLexical = true, modEnter = false, ssh = false } = {}) {
   const uiCode = readFileSync(new URL('../lib/native-ui.js', import.meta.url), 'utf8');
+  const clientCode = readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8');
+  const dir = mkdtempSync(join(tmpdir(), 'agy-draft-renderer-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const storage = new Map();
   const rpcCalls = [];
+  const disk = createComposerDraftsStore(dir);
   const docListeners = new Map();
   const winListeners = new Map();
-  const timeouts = [];
+  const timeouts = new Map();
+  const messages = new Map();
   let nextTimerId = 1;
-  let routePath = '/c/conv-a';
-  let mainText = '';
-  const lexicalListeners = new Set();
+  let routePath = startRoute;
+  let interval;
+  let ctx;
+  let provider;
+  let nextSend;
 
-  const fireLexicalUpdate = next => {
-    mainText = next;
-    for (const fn of [...lexicalListeners]) fn({ editorState: {} });
-  };
-
-  const editor = {
-    nodeType: 1,
-    isConnected: true,
-    get textContent() { return mainText; },
-    set textContent(v) { mainText = String(v); },
-    get innerText() { return mainText; },
-    contains(node) { return node === editor; },
-    closest(sel) {
-      if (/surface-composer-card/.test(sel)) return card;
-      return null;
-    },
-    __lexicalEditor: {
-      isComposing: () => false,
-      registerUpdateListener(fn) {
-        lexicalListeners.add(fn);
-        return () => lexicalListeners.delete(fn);
-      },
-      update(fn) { fn(); },
-      getEditorState() {
-        return {
-          _nodeMap: new Map([['root', {
-            selectEnd() {
-              let buf = mainText;
-              return {
-                insertText(t) { buf += t; mainText = buf; },
-                insertParagraph() { buf += '\n'; mainText = buf; }
-              };
-            }
-          }]])
-        };
+  function makeComposer(text = '') {
+    const listeners = new Set();
+    const editor = {
+      nodeType: 1,
+      isConnected: true,
+      textContent: text,
+      get innerText() { return this.textContent; },
+      contains(node) { return node === this; },
+      closest(sel) { return sel.includes('.surface-composer-card') ? card : null; }
+    };
+    if (hasLexical) {
+      editor.__lexicalEditor = {
+        isComposing: () => false,
+        registerUpdateListener(fn) {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        }
+      };
+    }
+    const card = {
+      nodeType: 1,
+      closest: () => null,
+      querySelector() { return editor; }
+    };
+    const button = {
+      nodeType: 1,
+      closest(sel) {
+        if (sel.includes('send-button')) return button;
+        if (sel.includes('.surface-composer-card')) return card;
+        return null;
       }
-    }
-  };
-  const sendBtn = {
-    nodeType: 1,
-    disabled: false,
-    closest(sel) {
-      if (/send-button/.test(sel)) return sendBtn;
-      if (/surface-composer-card/.test(sel)) return card;
-      return null;
-    }
-  };
-  const card = {
-    nodeType: 1,
-    closest: () => null,
-    querySelector(sel) { return /lexical-editor|contenteditable/.test(sel) ? editor : null; }
-  };
+    };
+    return { editor, card, button, listeners };
+  }
+  let composer = makeComposer();
 
-  function boot({ initialDiskDrafts = {} } = {}) {
+  function makeProvider() {
+    return {
+      forkConversation() {},
+      sendUserCascadeMessage() {
+        assert.ok(nextSend, 'test must provide a result for the next native send');
+        const result = nextSend;
+        nextSend = null;
+        return result;
+      }
+    };
+  }
+
+  function addListener(map, type, fn, opts) {
+    const entries = map.get(type) || [];
+    const entry = { fn, capture: Boolean(typeof opts === 'boolean' ? opts : opts?.capture) };
+    entries.push(entry);
+    map.set(type, entries);
+    opts?.signal?.addEventListener('abort', () => entries.splice(entries.indexOf(entry), 1));
+  }
+
+  function boot({ withService = true } = {}) {
+    ctx?.__agyPowertools?.dispose();
     docListeners.clear();
     winListeners.clear();
-    timeouts.length = 0;
-    lexicalListeners.clear();
-    const ctx = vm.createContext({
+    timeouts.clear();
+    provider = withService ? makeProvider() : { forkConversation() {} };
+    const source = { '__reactFiber$drafts': { tag: 10, memoizedProps: { value: provider } } };
+    composer.editor['__reactFiber$drafts'] = { memoizedProps: { sendWithModEnter: modEnter }, return: source['__reactFiber$drafts'] };
+    const renderer = vm.createContext({
       console, URL, Set, Map, Promise, Date, Math, JSON, AbortController,
       MutationObserver: class { observe() {} disconnect() {} },
       React: { createElement: () => null, Fragment: 'f', useState: v => [v, () => {}], useEffect() {}, useRef: v => ({ current: v }), useMemo: f => f(), useCallback: f => f },
       ReactDOM: { createRoot: () => ({ render() {}, unmount() {} }) },
       HC: () => null,
       location: { origin: 'https://127.0.0.1:59001', get pathname() { return routePath; } },
+      ...(ssh ? { sshRemote: { getState: async () => ({ currentHost: 'draft-test' }) } } : {}),
       localStorage: {
-        getItem: k => (storage.has(k) ? storage.get(k) : null),
-        setItem: (k, v) => storage.set(k, String(v)),
-        removeItem: k => storage.delete(k)
+        getItem: key => storage.get(key) ?? null,
+        setItem: (key, value) => storage.set(key, String(value)),
+        removeItem: key => storage.delete(key)
       },
       document: {
         readyState: 'complete',
-        title: 'Antigravity',
+        title: ssh ? 'Antigravity [SSH: draft-test]' : 'Antigravity',
         head: { append() {}, appendChild() {}, querySelectorAll: () => [] },
         body: { append() {}, appendChild() {}, querySelectorAll: () => [] },
         documentElement: { setAttribute() {}, removeAttribute() {}, toggleAttribute() {}, getAttribute: () => null, classList: { add() {}, remove() {}, toggle() {} }, style: { setProperty() {}, removeProperty() {} } },
-        activeElement: editor,
+        get activeElement() { return composer.editor; },
         createElement: () => ({ style: {}, dataset: {}, setAttribute() {}, removeAttribute() {}, appendChild() {}, remove() {}, classList: { add() {}, remove() {} } }),
         getElementById: () => null,
-        querySelector: () => null,
-        querySelectorAll: sel => (sel === '.surface-composer-card' ? [card] : []),
-        addEventListener(type, fn, opts) {
-          const arr = docListeners.get(type) || [];
-          const entry = { fn, capture: Boolean(typeof opts === 'boolean' ? opts : opts?.capture) };
-          arr.push(entry);
-          docListeners.set(type, arr);
-          opts?.signal?.addEventListener?.('abort', () => {
-            const idx = arr.indexOf(entry);
-            if (idx >= 0) arr.splice(idx, 1);
-          });
-        }
+        querySelector: sel => sel.startsWith('[aria-label="Message input"]') ? source : null,
+        querySelectorAll(sel) {
+          if (sel === '.surface-composer-card') return [composer.card];
+          if (sel === '[data-testid="user-input-step"]') return [...messages.keys()];
+          return [];
+        },
+        addEventListener: (...args) => addListener(docListeners, ...args)
       },
       window: {
         top: null, innerWidth: 1280, innerHeight: 800,
-        addEventListener(type, fn, opts) {
-          const arr = winListeners.get(type) || [];
-          const entry = { fn };
-          arr.push(entry);
-          winListeners.set(type, arr);
-          opts?.signal?.addEventListener?.('abort', () => {
-            const idx = arr.indexOf(entry);
-            if (idx >= 0) arr.splice(idx, 1);
-          });
-        },
+        addEventListener: (...args) => addListener(winListeners, ...args),
         removeEventListener() {}
       },
       setTimeout(fn, ms) {
         const id = nextTimerId++;
-        const rec = { id, fn, ms, cleared: false };
-        timeouts.push(rec);
+        timeouts.set(id, { fn, ms });
         return id;
       },
-      clearTimeout(id) {
-        const rec = timeouts.find(t => t.id === id);
-        if (rec) rec.cleared = true;
-      },
-      setInterval: () => 1,
+      clearTimeout: id => timeouts.delete(id),
+      setInterval(fn, ms) { if (ms === 2000) interval = fn; return 1; },
       clearInterval() {},
-      __agyBundleHash: 'test-draft-fix-hash',
+      __agyBundleHash: 'test-draft-hash',
       __agyInitialSettings: { enabled: true },
-      __agyInitialComposerDrafts: initialDiskDrafts,
+      __agyInitialComposerDrafts: disk.list(),
       __agyPowertoolsHost(raw) {
         const req = JSON.parse(raw);
         rpcCalls.push(req);
-        if (req.method === 'settings.get') {
-          ctx.__agyPowertoolsReceive(JSON.stringify({ id: req.id, result: { enabled: true } }));
-        } else {
-          ctx.__agyPowertoolsReceive(JSON.stringify({ id: req.id, result: { ok: true } }));
-        }
-      },
-      __agyNativeAdapter: {
-        active: true,
-        pendingEdit: null,
-        // Deliberately omit onUserSend firing (simulates pre-hook destructured sendUserCascadeMessage)
-        onUserSend: () => () => {},
-        findComposer: () => ({ editor: editor.__lexicalEditor }),
-        readComposerDraft: () => ({ text: mainText }),
-        replaceComposerText: text => { mainText = text; return true; },
-        composerCascadeId: () => routePath.replace(/^\/c\//, ''),
-        capabilities: () => ({}),
-        dispose() {}
+        let result;
+        if (req.method === 'settings.get') result = { enabled: true };
+        else if (req.method === 'drafts.set') result = disk.set(req.scopeKey, req.text, req.atMs);
+        else if (req.method === 'drafts.delete') result = disk.remove(req.scopeKey);
+        else if (req.method === 'drafts.list') result = { ok: true, drafts: disk.list() };
+        else result = { ok: true };
+        renderer.__agyPowertoolsReceive?.(req.id, result);
       }
     });
+    ctx = renderer;
     ctx.globalThis = ctx;
     ctx.window.top = ctx.window;
+    vm.runInContext(clientCode, ctx);
+    Object.assign(ctx.__agyNativeAdapter, {
+      composerCascadeId: () => routePath.match(/^\/c\/([^/]+)/)?.[1] || '',
+      readComposerDraft: target => ({ text: target.textContent }),
+      replaceComposerText: (text, target) => { target.textContent = text; return true; },
+      userMessage: node => messages.get(node),
+      capabilities: () => ({}),
+      installPage: () => false
+    });
     vm.runInContext(uiCode, ctx);
-    return ctx;
   }
 
-  // 1. Input listener must be bubble-phase (capture=false) so Lexical updates EditorState first
-  let ctx = boot();
-  assert.ok(lexicalListeners.size >= 1, 'Lexical update listener should attach immediately on boot');
-  const inputEntries = docListeners.get('input') || [];
-  assert.ok(inputEntries.length >= 1 && inputEntries.every(e => e.capture === false));
+  function fire(type, event = {}) {
+    for (const { fn } of docListeners.get(type) || []) fn({ type, target: composer.editor, ...event });
+  }
 
-  // 2. Typing saves via Lexical listener; selection-only updates do not reschedule timers; Ctrl+A + Backspace (NO DOM input event!) clears localStorage & disk immediately
-  fireLexicalUpdate('你分析一下，我把相关图片也下载下来了');
-  const savedLocalT = timeouts.findLast(t => t.ms === 400 && !t.cleared);
-  const savedDiskT = timeouts.findLast(t => t.ms === 1500 && !t.cleared);
-  fireLexicalUpdate('你分析一下，我把相关图片也下载下来了');
-  assert.equal(timeouts.findLast(t => t.ms === 400 && !t.cleared), savedLocalT, 'selection-only Lexical update must not reset debounce timer');
-  savedLocalT.fn();
-  savedDiskT.fn();
-  assert.equal(JSON.parse(storage.get('agy-powertools-pending-drafts'))['conv:conv-a'].text, '你分析一下，我把相关图片也下载下来了');
+  function update(text, { dom = !hasLexical, selectionOnly = false } = {}) {
+    composer.editor.textContent = text;
+    const changes = selectionOnly ? { dirtyElements: new Map(), dirtyLeaves: new Set() } : { dirtyLeaves: new Set(['root']) };
+    for (const fn of [...composer.listeners]) fn(changes);
+    if (dom) fire('input');
+  }
 
-  rpcCalls.length = 0;
-  fireLexicalUpdate('');
-  assert.equal(storage.has('agy-powertools-pending-drafts'), false);
-  assert.ok(rpcCalls.some(c => c.method === 'drafts.delete' && c.scopeKey === 'conv:conv-a'));
+  function runTimer(ms) {
+    const entry = [...timeouts].find(([, timer]) => timer.ms === ms);
+    if (!entry) return false;
+    timeouts.delete(entry[0]);
+    entry[1].fn();
+    return true;
+  }
 
-  // 3. Restored draft deleted via Lexical (no DOM input) clears permanently and never resurrects
-  ctx.__agyPowertools.dispose();
-  assert.equal(lexicalListeners.size, 0, 'dispose must detach Lexical listener');
-  storage.clear();
-  mainText = '';
-  rpcCalls.length = 0;
-  ctx = boot({
-    initialDiskDrafts: { 'conv:conv-a': { text: '已恢复草稿', atMs: Date.now() } }
-  });
-  timeouts.find(t => t.ms === 600 && !t.cleared).fn();
-  assert.equal(mainText, '已恢复草稿');
-  fireLexicalUpdate('');
-  assert.equal(storage.has('agy-powertools-pending-drafts'), false);
-  assert.ok(rpcCalls.some(c => c.method === 'drafts.delete' && c.scopeKey === 'conv:conv-a'));
+  function send(cascadeId, text, { clientMessageId = 'draft-send' } = {}) {
+    const method = provider.sendUserCascadeMessage;
+    let resolve;
+    let reject;
+    nextSend = new Promise((success, failure) => { resolve = success; reject = failure; });
+    const promise = method({ cascadeId, clientMessageId, items: messageItems(text) });
+    return { resolve, reject, promise };
+  }
 
-  // 4. Route switch while editor has unsent draft preserves BOTH conversations (Lexical clear after pathname change must be ignored!)
-  storage.clear();
-  storage.set('agy-powertools-pending-drafts', JSON.stringify({
-    'conv:conv-b': { text: '会话 B 真实草稿', atMs: Date.now() }
-  }));
-  fireLexicalUpdate('会话 A 真实草稿');
-  timeouts.findLast(t => t.ms === 400 && !t.cleared).fn();
-  // Simulate router switching pathname to /c/conv-b BEFORE Antigravity clears reused editor
-  routePath = '/c/conv-b';
-  fireLexicalUpdate('');
-  const afterSwitchStore = JSON.parse(storage.get('agy-powertools-pending-drafts'));
-  assert.equal(afterSwitchStore['conv:conv-a'].text, '会话 A 真实草稿');
-  assert.equal(afterSwitchStore['conv:conv-b'].text, '会话 B 真实草稿');
+  function renderMessage(cascadeId, text, { optimistic = false, createdAt = Date.now(), id = 'cached-send' } = {}) {
+    const node = {};
+    const message = {
+      cascadeId,
+      isOptimistic: optimistic,
+      metadata: { createdAt: { seconds: Math.floor(createdAt / 1000), nanos: createdAt % 1000 * 1000000 } },
+      step: { clientMessageId: id, items: messageItems(text) }
+    };
+    messages.set(node, message);
+    return message;
+  }
 
-  // 5. Fallback when Lexical registerUpdateListener is unavailable: beforeinput(delete) + submit-intent fallback
-  ctx.__agyPowertools.dispose();
-  storage.clear();
-  routePath = '/c/conv-c';
-  mainText = '发送测试消息';
-  rpcCalls.length = 0;
-  ctx = boot();
-  lexicalListeners.clear();
-  for (const h of docListeners.get('input') || []) h.fn({ target: editor });
-  timeouts.findLast(t => t.ms === 400 && !t.cleared).fn();
-  assert.equal(JSON.parse(storage.get('agy-powertools-pending-drafts'))['conv:conv-c'].text, '发送测试消息');
-  // 5a. Enter that inserts a newline (sendWithModEnter on -> editor stays non-empty) must NOT clear draft
-  for (const h of docListeners.get('keydown') || []) h.fn({ key: 'Enter', shiftKey: false, altKey: false, isComposing: false, target: editor });
-  mainText = '发送测试消息\n第二行';
-  timeouts.findLast(t => t.ms === 120 && !t.cleared).fn();
-  assert.equal(JSON.parse(storage.get('agy-powertools-pending-drafts'))['conv:conv-c'].text, '发送测试消息');
-  // 5b. Clicking Send button empties editor -> submit-intent clears localStorage & disk even without onUserSend
-  for (const h of docListeners.get('click') || []) h.fn({ target: sendBtn });
-  mainText = '';
-  const submitCheck = timeouts.findLast(t => t.ms === 120 && !t.cleared);
-  assert.ok(submitCheck);
-  submitCheck.fn();
-  assert.equal(storage.has('agy-powertools-pending-drafts'), false);
-  assert.ok(rpcCalls.some(c => c.method === 'drafts.delete' && c.scopeKey === 'conv:conv-c'));
+  return {
+    boot, update, fire, send, runTimer, renderMessage, storage, disk, docListeners, rpcCalls,
+    get adapter() { return ctx.__agyNativeAdapter; },
+    get composer() { return composer; },
+    get provider() { return provider; },
+    setRoute(path) { routePath = path; composer.editor.textContent = ''; },
+    remount() {
+      const fiber = composer.editor['__reactFiber$drafts'];
+      composer.editor.isConnected = false;
+      composer = makeComposer();
+      composer.editor['__reactFiber$drafts'] = fiber;
+    },
+    async refresh() { interval(); await new Promise(resolve => setImmediate(resolve)); },
+    flushUnload() { for (const { fn } of winListeners.get('beforeunload') || []) fn(); },
+    localText(scopeKey) { return JSON.parse(storage.get(DRAFT_STORAGE_KEY) || '{}')[scopeKey]?.text; },
+    diskText(scopeKey) { return disk.list()[scopeKey]?.text; },
+    dispose() { ctx.__agyPowertools?.dispose(); }
+  };
+}
 
-  // 5c. beforeinput(deleteContentBackward) prevented by Lexical (no DOM input) clears via 0ms post-commit sync
-  mainText = '待剪切文本';
-  for (const h of docListeners.get('input') || []) h.fn({ target: editor });
-  timeouts.findLast(t => t.ms === 400 && !t.cleared).fn();
-  assert.equal(JSON.parse(storage.get('agy-powertools-pending-drafts'))['conv:conv-c'].text, '待剪切文本');
-  rpcCalls.length = 0;
-  for (const h of docListeners.get('beforeinput') || []) h.fn({ type: 'beforeinput', inputType: 'deleteContentBackward', target: editor });
-  mainText = '';
-  timeouts.findLast(t => t.ms === 0 && !t.cleared).fn();
-  assert.equal(storage.has('agy-powertools-pending-drafts'), false);
-  assert.ok(rpcCalls.some(c => c.method === 'drafts.delete' && c.scopeKey === 'conv:conv-c'));
+test('drafts observe Lexical changes, skip selection updates, and detach on a remount or dispose', async t => {
+  const ui = createDraftHarness(t);
+  ui.boot();
+  const original = ui.composer;
+  assert.equal(original.listeners.size, 1);
+  assert.ok(ui.docListeners.get('input').every(listener => !listener.capture));
+  ui.update('restored draft');
+  ui.update('ignored selection-only read', { selectionOnly: true });
+  assert.ok(ui.runTimer(400));
+  assert.ok(ui.runTimer(1500));
+  assert.equal(ui.localText('conv:conv-a'), 'restored draft');
+  assert.equal(ui.diskText('conv:conv-a'), 'restored draft');
 
-  // 6. Stale disk draft older than tombstone is pruned from Sidecar disk after settings load
-  const staleAt = Date.now() - 10_000;
-  ctx.__agyPowertools.dispose();
-  rpcCalls.length = 0;
-  ctx = boot({
-    initialDiskDrafts: { 'conv:conv-c': { text: '已经发送过的旧草稿', atMs: staleAt } }
-  });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(storage.has('agy-powertools-pending-drafts'), false);
-  assert.ok(rpcCalls.some(c => c.method === 'drafts.delete' && c.scopeKey === 'conv:conv-c'));
+  ui.remount();
+  assert.ok(ui.runTimer(600));
+  assert.equal(original.listeners.size, 0);
+  assert.equal(ui.composer.listeners.size, 1);
+  assert.equal(ui.composer.editor.textContent, 'restored draft');
+  ui.update('');
+  assert.equal(ui.localText('conv:conv-a'), undefined);
+  assert.equal(ui.diskText('conv:conv-a'), undefined);
+  ui.dispose();
+  assert.equal(ui.composer.listeners.size, 0);
+  assert.equal(ui.docListeners.get('input').length, 0);
+});
 
-  ctx.__agyPowertools.dispose();
+test('a late acknowledgement for A preserves B typed in the same composer before either debounce', async t => {
+  const ui = createDraftHarness(t);
+  ui.boot();
+  ui.update('message A');
+  ui.fire('keydown', { key: 'Enter' });
+  ui.update('');
+  const a = ui.send('conv-a', 'message A');
+  ui.update('draft B');
+  a.resolve({});
+  await a.promise;
+  assert.equal(ui.localText('conv:conv-a'), 'draft B');
+  assert.equal(ui.diskText('conv:conv-a'), 'draft B');
+});
+
+test('the second identical draft survives an acknowledgement, a route switch, and disk-only rehydration', async t => {
+  const ui = createDraftHarness(t);
+  ui.boot();
+  ui.update('可以');
+  ui.fire('click', { target: ui.composer.button });
+  ui.update('');
+  const first = ui.send('conv-a', '可以');
+  const submittedAt = ui.disk.list()['conv:conv-a'].atMs;
+  ui.update('可以');
+  first.resolve({});
+  await first.promise;
+  assert.ok(ui.disk.list()['conv:conv-a'].atMs > submittedAt);
+
+  await ui.refresh();
+  ui.setRoute('/c/conv-b');
+  await ui.refresh();
+  ui.setRoute('/c/conv-a');
+  await ui.refresh();
+  ui.runTimer(350);
+  assert.equal(ui.composer.editor.textContent, '可以');
+
+  ui.setRoute('/c/conv-a');
+  ui.storage.clear();
+  ui.boot();
+  ui.runTimer(600);
+  assert.equal(ui.diskText('conv:conv-a'), '可以');
+  assert.equal(ui.composer.editor.textContent, '可以');
+});
+
+test('acknowledgement for an established conversation clears only its draft after typing at path:/', async t => {
+  const ui = createDraftHarness(t);
+  ui.boot();
+  ui.update('message A');
+  ui.fire('keydown', { key: 'Enter' });
+  const a = ui.send('conv-a', 'message A');
+  ui.setRoute('/');
+  ui.runTimer(0);
+  ui.update('new conversation draft B', { dom: true });
+  a.resolve({});
+  await a.promise;
+  ui.runTimer(400);
+  ui.runTimer(1500);
+  assert.equal(ui.localText('conv:conv-a'), undefined);
+  assert.equal(ui.diskText('conv:conv-a'), undefined);
+  assert.equal(ui.localText('path:/'), 'new conversation draft B');
+  assert.equal(ui.diskText('path:/'), 'new conversation draft B');
+});
+
+test('new conversation acknowledgement protects a replacement root draft and a failed send retains its snapshot', async t => {
+  const ui = createDraftHarness(t, { startRoute: '/' });
+  ui.boot();
+  ui.update('new conversation message');
+  ui.fire('click', { target: ui.composer.button });
+  ui.update('');
+  ui.setRoute('/c/new-conv');
+  const outbound = ui.send('new-conv', 'new conversation message');
+  await ui.refresh();
+  ui.setRoute('/');
+  await ui.refresh();
+  ui.update('unsent root draft');
+  outbound.resolve({});
+  await outbound.promise;
+  assert.equal(ui.localText('path:/'), 'unsent root draft');
+  assert.equal(ui.diskText('path:/'), 'unsent root draft');
+
+  ui.fire('keydown', { key: 'Enter' });
+  ui.update('');
+  const failed = ui.send('failed-new-conv', 'unsent root draft');
+  ui.flushUnload();
+  failed.reject(new Error('service unavailable'));
+  await assert.rejects(failed.promise, /service unavailable/);
+  assert.equal(ui.localText('path:/'), 'unsent root draft');
+  assert.equal(ui.diskText('path:/'), 'unsent root draft');
+  ui.storage.clear();
+  ui.boot();
+  ui.runTimer(600);
+  assert.equal(ui.composer.editor.textContent, 'unsent root draft');
+});
+
+test('the cached-send fallback requires a fresh committed user message even after an optimistic navigation', async t => {
+  const ui = createDraftHarness(t, { startRoute: '/', hasLexical: false, modEnter: true });
+  ui.boot();
+  ui.update('cached send');
+  ui.runTimer(400);
+  ui.fire('keydown', { key: 'Enter' });
+  ui.update('cached send\n');
+  ui.setRoute('/c/unrelated');
+  assert.equal(ui.runTimer(0), false, 'plain Enter configured for newlines must not arm a send');
+  await ui.refresh();
+  assert.equal(ui.diskText('path:/'), 'cached send\n');
+
+  ui.setRoute('/');
+  await ui.refresh();
+  ui.update('cached send');
+  ui.fire('keydown', { key: 'Enter', ctrlKey: true });
+  ui.setRoute('/c/optimistic');
+  ui.runTimer(0);
+  ui.renderMessage('optimistic', 'cached send', { createdAt: Date.now() - 10000, id: 'old' });
+  const optimistic = ui.renderMessage('optimistic', 'cached send', { optimistic: true });
+  await ui.refresh();
+  assert.equal(ui.localText('path:/'), 'cached send');
+  assert.equal(ui.diskText('path:/'), 'cached send');
+  optimistic.isOptimistic = false;
+  await ui.refresh();
+  assert.equal(ui.localText('path:/'), undefined);
+  assert.equal(ui.diskText('path:/'), undefined);
+});
+
+test('a cached new conversation send can finish before the optimistic message renders', async t => {
+  const ui = createDraftHarness(t, { startRoute: '/' });
+  ui.boot();
+  ui.update('quick send');
+  ui.fire('click', { target: ui.composer.button });
+  ui.update('');
+  ui.setRoute('/c/created');
+  ui.runTimer(0);
+  ui.renderMessage('different', 'quick send', { id: 'unrelated' });
+  await ui.refresh();
+  assert.equal(ui.diskText('path:/'), 'quick send');
+  ui.renderMessage('created', 'quick send');
+  await ui.refresh();
+  assert.equal(ui.diskText('path:/'), undefined);
+});
+
+test('composition, a stopped send shortcut, and the manual delete fallback keep distinct behavior', async t => {
+  const ui = createDraftHarness(t, { hasLexical: false });
+  ui.boot();
+  ui.update('IME draft');
+  ui.runTimer(400);
+  ui.runTimer(1500);
+  ui.fire('compositionstart');
+  ui.fire('keydown', { key: 'Enter', isComposing: true });
+  ui.update('');
+  ui.flushUnload();
+  assert.equal(ui.diskText('conv:conv-a'), 'IME draft');
+  ui.fire('compositionend');
+  ui.runTimer(0);
+  assert.equal(ui.diskText('conv:conv-a'), 'IME draft');
+  ui.update('IME draft');
+  ui.fire('keydown', { key: 'Enter', keyCode: 229 });
+  ui.fire('keydown', { key: 'Enter', defaultPrevented: true });
+  assert.equal(ui.runTimer(0), false);
+  ui.fire('beforeinput', { inputType: 'deleteContentBackward' });
+  ui.composer.editor.textContent = '';
+  assert.ok(ui.runTimer(0));
+  assert.equal(ui.localText('conv:conv-a'), undefined);
+  assert.equal(ui.diskText('conv:conv-a'), undefined);
+
+  ui.dispose();
+  ui.disk.set('conv:conv-a', 'stale sent draft', Date.now() - 10000);
+  ui.boot();
+  ui.runTimer(600);
+  assert.equal(ui.diskText('conv:conv-a'), 'stale sent draft');
+  assert.equal(ui.localText('conv:conv-a'), undefined);
+  assert.equal(ui.composer.editor.textContent, '');
+});
+
+test('SSH service without a send method can mount later and remount without mixing originals', async t => {
+  const ui = createDraftHarness(t, { ssh: true });
+  ui.boot({ withService: false });
+  const first = ui.provider;
+  const second = { forkConversation() {}, sendUserCascadeMessage: () => ({ ok: false }) };
+  const originalFirst = () => ({ ok: true });
+  const originalSecond = second.sendUserCascadeMessage;
+  first.sendUserCascadeMessage = originalFirst;
+  const source = provider => ({ '__reactFiber$test': { tag: 10, memoizedProps: { value: provider } } });
+  const events = [];
+  const legacyEvents = [];
+  ui.adapter.onUserSend(event => events.push(event), { lifecycle: true });
+  ui.adapter.onUserSend(event => legacyEvents.push(event.cascadeId));
+  ui.adapter.ensureRequestHook(source(first));
+  const capturedFirst = first.sendUserCascadeMessage;
+  ui.adapter.ensureRequestHook(source(first));
+  assert.equal(first.sendUserCascadeMessage, capturedFirst);
+  ui.adapter.ensureRequestHook(source(second));
+  assert.equal(first.sendUserCascadeMessage, originalFirst);
+  assert.notEqual(second.sendUserCascadeMessage, originalSecond);
+  assert.deepEqual(await capturedFirst({ cascadeId: 'first' }), { ok: true });
+  assert.deepEqual(await second.sendUserCascadeMessage({ cascadeId: 'second' }), { ok: false });
+  assert.deepEqual(events.map(({ phase, cascadeId }) => [phase, cascadeId]), [
+    ['start', 'first'], ['success', 'first'], ['start', 'second'], ['fail', 'second']
+  ]);
+  assert.deepEqual(legacyEvents, ['first']);
+  assert.equal(events[0].id, events[1].id);
+  assert.equal(events[2].id, events[3].id);
+  ui.dispose();
+  assert.equal(second.sendUserCascadeMessage, originalSecond);
 });
